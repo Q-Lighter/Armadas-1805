@@ -118,6 +118,10 @@
       "types": "./dist/bots.d.ts",
       "default": "./dist/bots.js"
     },
+    "./return-to-lobby": {
+      "types": "./dist/returnToLobby.d.ts",
+      "default": "./dist/returnToLobby.js"
+    },
     "./player-identity": {
       "types": "./dist/playerIdentity.d.ts",
       "default": "./dist/playerIdentity.js"

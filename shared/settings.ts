@@ -1200,6 +1200,11 @@ export const settings = {
     codeActiveHours: 24,
     /** A directory reservation retries this many codes before giving up. */
     codeAttempts: 100,
+    /** Draft: a return-to-lobby request lasts this many real seconds. */
+    returnToLobbyRequestSeconds: 60,
+    /** Draft: after a failed request, its author waits this long to ask
+     *  again. */
+    returnToLobbyCooldownSeconds: 120,
   },
 
   /** Username/password accounts. Supabase Auth receives a made-up email. */

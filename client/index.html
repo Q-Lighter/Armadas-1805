@@ -600,6 +600,10 @@
         <button class="btn size-option" type="button" data-layout="phone" aria-pressed="false">Phone</button>
         <button class="btn size-option" type="button" data-layout="desktop" aria-pressed="false">Desktop</button>
       </div>
+      <div class="menu-return">
+        <button class="btn" id="return-lobby-btn" type="button" disabled>Return to lobby</button>
+        <p class="menu-return-reason" id="return-lobby-reason" role="status">Return to lobby is only for lobby games</p>
+      </div>
       <button class="btn" id="developer-btn" type="button" hidden>Developer</button>
       <div class="size-picker" role="group" aria-label="UI size">
         <span class="size-label">Text size</span>
@@ -637,6 +641,22 @@
           <ul id="layout-audit-list"></ul>
         </details>
       </details>
+    </section>
+
+    <!-- 4B-return: the request is asked first, with the cost in plain words. -->
+    <section class="return-confirm paper" id="return-lobby-confirm" role="dialog" aria-labelledby="return-lobby-confirm-title" hidden>
+      <div class="panel-head">
+        <div>
+          <p class="kicker">Return to lobby</p>
+          <h2 id="return-lobby-confirm-title">Return to the lobby?</h2>
+        </div>
+      </div>
+      <p class="return-warning">Returning to the lobby ends this game. It will not be saved.</p>
+      <p class="return-question" id="return-lobby-question">Ask everyone to return to the lobby?</p>
+      <div class="return-actions">
+        <button class="btn btn-seal" id="return-lobby-confirm-yes" type="button">Confirm</button>
+        <button class="btn" id="return-lobby-confirm-no" type="button">Cancel</button>
+      </div>
     </section>
 
     <!-- Test and dev rooms only. This whole panel is removed before release. -->
@@ -744,6 +764,7 @@
         <button class="btn" id="test-reset-room" type="button">Reset room</button>
         <button class="btn" id="perf-toggle" type="button" aria-pressed="false">Performance: off</button>
         <button class="btn" id="effect-gallery" type="button" aria-pressed="false">Effect gallery</button>
+        <button class="btn" id="test-fake-return" type="button">Fake a request from another player</button>
         <button class="btn" id="debug-log-toggle" type="button" aria-expanded="false">Debug log</button>
         <pre class="debug-log" id="debug-log-lines" hidden></pre>
       </div>
@@ -1384,6 +1405,17 @@
     </section>
     <p class="game-slot chart-notice" id="notice" role="status" aria-live="polite" hidden></p>
     <p class="game-slot chart-notice" id="notice-2" role="status" aria-live="polite" hidden></p>
+
+    <!-- 4B-return: a small banner over whatever sheet is open. It never
+         replaces the page, so nothing the captain was reading is wiped. -->
+    <section class="return-banner paper" id="return-lobby-banner" role="status" aria-live="polite" hidden>
+      <p class="return-banner-text" id="return-lobby-banner-text"></p>
+      <span class="return-banner-countdown" id="return-lobby-countdown"></span>
+      <div class="return-banner-actions" id="return-lobby-banner-actions">
+        <button class="btn btn-seal" id="return-lobby-agree" type="button">Agree</button>
+        <button class="btn" id="return-lobby-decline" type="button">Decline</button>
+      </div>
+    </section>
 
     <div class="map-compass" id="map-compass" aria-label="Compass"></div>
     <div class="scale-bar" id="scale-bar"><span id="scale-bar-label">0 km</span></div>

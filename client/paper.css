@@ -5251,3 +5251,79 @@ body {
   .lobby-columns { grid-template-columns: minmax(0, 1fr); }
   .lobby-code { font-size: calc(1.9rem * var(--ui-scale)); }
 }
+
+/* 4B-return: the request to go back to the lobby together. The banner is a
+   small strip over the screen; it never replaces an open sheet. */
+.menu-return {
+  display: grid;
+  gap: 0.25rem;
+  margin-bottom: 0.4rem;
+}
+.menu-return .btn {
+  width: 100%;
+  min-height: var(--tap);
+}
+.menu-return-reason {
+  margin: 0;
+  min-height: 1em;
+  color: var(--ink-faded);
+  font-size: calc(0.72rem * var(--ui-scale));
+}
+.menu-return-reason:empty {
+  display: none;
+}
+
+.return-confirm {
+  position: fixed;
+  z-index: 59;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(460px, calc(100vw - 24px));
+  max-height: min(82dvh, 680px);
+  overflow: auto;
+  padding: calc(0.9rem * var(--ui-scale));
+}
+.return-confirm[hidden],
+.return-banner[hidden] {
+  display: none;
+}
+.return-warning {
+  margin: 0 0 0.5rem;
+  color: #7c1d1d;
+  font-weight: 700;
+}
+.return-question {
+  margin: 0 0 0.7rem;
+  font-weight: 600;
+}
+.return-actions,
+.return-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.return-actions .btn,
+.return-banner-actions .btn {
+  flex: 1 1 8rem;
+  min-height: 44px;
+}
+
+.return-banner {
+  position: fixed;
+  z-index: 62;
+  left: 8px;
+  bottom: 176px; /* clears the bottom-left Tools, Multi and Stance row */
+  display: grid;
+  gap: 0.35rem;
+  width: min(420px, calc(100vw - 16px));
+  padding: 0.5rem 0.6rem;
+}
+.return-banner-text {
+  margin: 0;
+  font-weight: 600;
+}
+.return-banner-countdown {
+  color: var(--ink-faded);
+  font-size: 0.8rem;
+}

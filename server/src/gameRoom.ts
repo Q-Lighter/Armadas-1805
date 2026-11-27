@@ -145,6 +145,16 @@ import {
   type Lobby,
   type LobbyResult,
 } from "@naval/shared/lobby";
+import {
+  finishReturnToLobby,
+  newReturnToLobbyState,
+  returnToLobbyResultText,
+  settleReturnToLobby,
+  startReturnToLobby,
+  voteReturnToLobby,
+  type ReturnToLobbyOutcome,
+  type ReturnToLobbyState,
+} from "@naval/shared/return-to-lobby";
 import { chooseJoinNavy, chooseTeamNavy, parseDummyBehaviour, type DummyBehaviour } from "@naval/shared/test-setup";
 import { parseShipClass } from "@naval/shared/ship-rules";
 import type { ShipClassId } from "@naval/shared/ships";
@@ -222,6 +232,8 @@ export class GameRoom {
   /** World player id to the account that currently controls it. */
   private readonly slotAccounts = new Map<string, string>();
   private gameHostId: string | null = null;
+  /** 4B-return: at most one return-to-lobby request is open at a time. */
+  private returnState: ReturnToLobbyState = newReturnToLobbyState();
   private readonly pendingTakeovers: TakeoverRequest[] = [];
   private readonly connections = new Map<WebSocket, RoomConnection>();
   private emptySinceMs: number | null = null;
@@ -1100,6 +1112,168 @@ export class GameRoom {
     return { ok: true };
   }
 
+  // ---- 4B-return: everyone goes back to the lobby together ---------------
+
+  /** The other connected human captains of this lobby, in lobby order. */
+  private connectedReturnVoters(requesterId: string): Array<{ id: string; name: string }> {
+    const lobby = this.lobby;
+    if (!lobby) return [];
+    const voters: Array<{ id: string; name: string }> = [];
+    for (const player of lobby.players) {
+      if (player.accountId === requesterId) continue;
+      if (!this.sockets.get(player.accountId)) continue;
+      voters.push({ id: player.accountId, name: player.name });
+    }
+    return voters;
+  }
+
+  /** Every connected human captain, used to skip absent voters. */
+  private connectedHumanIds(): Set<string> {
+    const ids = new Set<string>();
+    const lobby = this.lobby;
+    if (!lobby) return ids;
+    for (const player of lobby.players) {
+      if (this.sockets.get(player.accountId)) ids.add(player.accountId);
+    }
+    return ids;
+  }
+
+  /** Start or answer a return-to-lobby request. Orders never leak here. */
+  private onReturnToLobbyOrder(
+    playerId: string,
+    type: "returnToLobby" | "returnVote",
+    agree: boolean,
+    ack: (ok: boolean, text?: string) => void,
+  ): void {
+    const lobby = this.lobby;
+    if (!lobby || lobby.startedAtMs === null || this.world.kind !== "normal") {
+      ack(false, "Return to lobby is only for lobby games.");
+      return;
+    }
+    const now = Date.now();
+    if (type === "returnToLobby") {
+      const player = lobby.players.find((row) => row.accountId === playerId);
+      if (!player) {
+        ack(false, "You are not in this game's lobby.");
+        return;
+      }
+      const started = startReturnToLobby(this.returnState, {
+        id: randomSlotId(),
+        requesterId: playerId,
+        requesterName: player.name,
+        voters: this.connectedReturnVoters(playerId),
+      }, now);
+      if (!started.ok) {
+        ack(false, started.error);
+        return;
+      }
+      ack(true);
+      const request = started.request;
+      if (started.passed) {
+        // One connected human: no vote, return at once.
+        this.closeReturnRequest("agreed");
+        return;
+      }
+      const asker = this.sockets.get(playerId);
+      if (asker) {
+        this.send(asker, {
+          t: "returnSent",
+          requesterName: request.requesterName,
+          expiresAtMs: request.expiresAtMs,
+        });
+      }
+      for (const voter of request.voters) {
+        const socket = this.sockets.get(voter);
+        if (!socket) continue;
+        this.send(socket, {
+          t: "returnRequest",
+          request: {
+            id: request.id,
+            requesterName: request.requesterName,
+            expiresAtMs: request.expiresAtMs,
+          },
+        });
+      }
+      return;
+    }
+
+    const voted = voteReturnToLobby(
+      this.returnState,
+      playerId,
+      agree,
+      this.connectedHumanIds(),
+      now,
+    );
+    if (!voted.ok) {
+      ack(false, voted.error);
+      return;
+    }
+    ack(true);
+    const name = this.returnState.request?.names[playerId] ??
+      this.world.playerRecords.get(playerId)?.name ?? "A captain";
+    for (const [, socket] of this.sockets.entries()) {
+      this.send(socket, { t: "returnVote", name, agree });
+    }
+    if (voted.outcome !== "pending") this.closeReturnRequest(voted.outcome);
+  }
+
+  /** Close the open request, tell everyone the result and return if it passed. */
+  private closeReturnRequest(outcome: ReturnToLobbyOutcome): void {
+    const request = finishReturnToLobby(this.returnState, outcome, Date.now());
+    if (!request) return;
+    const text = returnToLobbyResultText(request, outcome);
+    const agreed = outcome === "agreed";
+    const cooldownUntilMs = agreed
+      ? 0
+      : Date.now() + settings.lobby.returnToLobbyCooldownSeconds * 1_000;
+    for (const [playerId, socket] of this.sockets.entries()) {
+      this.send(socket, {
+        t: "returnResult",
+        agreed,
+        text,
+        requesterName: request.requesterName,
+        mine: playerId === request.requesterId,
+        cooldownUntilMs,
+      });
+    }
+    if (agreed) this.returnEveryoneToLobby();
+  }
+
+  /** End the game for everyone at the same moment and reopen its lobby. */
+  private returnEveryoneToLobby(): void {
+    const lobby = this.lobby;
+    if (!lobby) return;
+    // Same code, same captains, same navies, same flagship names. Ready flags
+    // reset, so the host presses Ready again and names unlock once more.
+    for (const player of lobby.players) player.ready = false;
+    lobby.startedAtMs = null;
+    this.persistLobby();
+    const code = lobby.code;
+    for (const player of lobby.players) {
+      const socket = this.sockets.get(player.accountId);
+      if (!socket) continue;
+      const connection = this.connections.get(socket);
+      if (connection) {
+        connection.mode = "lobby";
+        connection.playerId = "";
+        connection.slotId = player.id;
+      }
+      this.sockets.remove(player.accountId, socket);
+      this.lobbySockets.set(player.id, socket);
+      this.send(socket, { t: "returnedToLobby", code });
+    }
+    this.streams.clear();
+    this.ghosts.clear();
+    this.slotAccounts.clear();
+    this.returnState = newReturnToLobbyState();
+    this.gameHostId = lobby.players.find((player) => player.id === lobby.hostId)?.accountId ?? null;
+    // The finished world is discarded; saving arrives in a later phase.
+    this.world = createWorld(code, { npcs: true });
+    this.loop.stop();
+    this.reportDirectory("lobby", lobby.players.length);
+    this.broadcastLobby();
+  }
+
   /** Restore the started world after a Durable Object restart. */
   private ensureStartedWorld(): void {
     const lobby = this.lobby;
@@ -1333,6 +1507,13 @@ export class GameRoom {
     this.metrics.noteWorldStep(this.lastStepMs, now);
     this.samplePerformance(now);
     this.sendScenarioStatus(now);
+    // A return-to-lobby vote can pass because a voter left, or run out of time.
+    const returnOutcome = settleReturnToLobby(
+      this.returnState,
+      this.connectedHumanIds(),
+      now,
+    );
+    if (returnOutcome) this.closeReturnRequest(returnOutcome);
     this.ticks += 1;
     const regular = this.ticks % broadcastEvery === 0;
     const battleEvery = Math.max(
@@ -1674,6 +1855,7 @@ export class GameRoom {
       note?: unknown;
       request?: unknown;
       accept?: unknown;
+      agree?: unknown;
     };
 
     if (order.t === "networkMode") {
@@ -1726,6 +1908,12 @@ export class GameRoom {
         socket?.send(JSON.stringify({ t: "ack", id: order.id, ok, text }));
       }
     };
+    if (order.t === "returnToLobby" || order.t === "returnVote") {
+      // Eliminated and finished players may still answer, so these come before
+      // the ordinary order gates below.
+      this.onReturnToLobbyOrder(playerId, order.t, order.agree === true, ack);
+      return;
+    }
     if (order.t === "scenario") {
       if (!testOnly) {
         ack(false, "Test tools are removed in normal rooms.");

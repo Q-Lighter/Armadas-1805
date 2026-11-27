@@ -823,5 +823,46 @@ assert.equal(alpha.document.getElementById("log-route-form").hidden, true, "Star
 const startedRoutes = bootRoom.world.owners.get(alphaId).tradeRoutes;
 assert.equal(startedRoutes.size, 1, "the new route is running on the server");
 
+// ---- 4B-return: the Menu button and the fake banner in the real client ---
+// Alpha is in a test room, so the button is visible, disabled and says why.
+alpha.document.getElementById("menu-btn").click();
+advanceMs(50);
+const returnButton = alpha.document.getElementById("return-lobby-btn");
+assert.ok(returnButton, "the Return to lobby button is in the Menu");
+assert.equal(returnButton.hidden, false, "the Return to lobby button is never hidden");
+assert.equal(returnButton.disabled, true, "a test room cannot return to a lobby");
+assert.equal(
+  alpha.document.getElementById("return-lobby-reason").textContent,
+  "Return to lobby is only for lobby games",
+  "the disabled button carries its reason",
+);
+
+// The Developer sheet can fake the banner with one human. It must not wipe
+// the sheet the captain is reading.
+alpha.document.getElementById("developer-btn").click();
+advanceMs(50);
+assert.equal(alpha.document.getElementById("test-tools").hidden, false, "Developer opened Test tools");
+alpha.document.getElementById("test-fake-return").click();
+advanceMs(50);
+assert.equal(alpha.document.getElementById("test-tools").hidden, false,
+  "the banner leaves the open Developer sheet alone");
+assert.equal(alpha.document.getElementById("return-lobby-banner").hidden, false,
+  "the fake banner is on screen");
+assert.equal(
+  alpha.document.getElementById("return-lobby-banner-text").textContent,
+  "Test Captain asks to return to the lobby",
+);
+assert.match(alpha.document.getElementById("return-lobby-countdown").textContent, /^\d+s$/);
+alpha.document.getElementById("return-lobby-agree").click();
+advanceMs(50);
+assert.equal(
+  alpha.document.getElementById("return-lobby-banner-text").textContent,
+  "Fake request: everyone agreed",
+);
+assert.equal(alpha.document.getElementById("test-tools").hidden, false,
+  "the sheet is still open after answering");
+alpha.document.getElementById("test-tools-close").click();
+advanceMs(50);
+
 console.log("HARNESS OK");
 process.exit(0);

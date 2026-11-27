@@ -51,6 +51,7 @@ import {
 } from "./account.js";
 import { createLobbyUi, type LobbyUiOptions } from "./lobby.js";
 import { createLobbyLogin } from "./lobbyLogin.js";
+import { createReturnToLobbyUi } from "./returnToLobby.js";
 import { createSupabaseAccountApi, loadAccountConfig } from "./supabaseAccount.js";
 import type {
   EscortSnapshot,
@@ -1106,6 +1107,7 @@ async function start(): Promise<void> {
   const victoryClose = element<HTMLButtonElement>("victory-close");
   const victoryReset = element<HTMLButtonElement>("victory-reset");
   const testToolsButton = element<HTMLButtonElement>("test-tools-btn");
+  const testFakeReturn = element<HTMLButtonElement>("test-fake-return");
   const testTools = element<HTMLElement>("test-tools");
   const testToolsClose = element<HTMLButtonElement>("test-tools-close");
   const testReportButton = element<HTMLButtonElement>("test-report");
@@ -1487,6 +1489,8 @@ async function start(): Promise<void> {
     room = clean;
     roomOut.textContent = room;
     roomKind = "normal";
+    lobbyGameStarted = false;
+    returnUi.reset();
     lobbyUi?.showLobbyConnecting(room);
     void connect();
   }
@@ -1512,6 +1516,8 @@ async function start(): Promise<void> {
     room = "";
     roomOut.textContent = "—";
     roomKind = "normal";
+    lobbyGameStarted = false;
+    returnUi.reset();
   }
 
   const lobbyLogin = createLobbyLogin({
@@ -1958,6 +1964,25 @@ async function start(): Promise<void> {
   let target: { x: number; y: number } | null = null;
   let retry: number | null = null;
   let takenOver = false;
+  /** 4B-return: true while this page is in a started game with a lobby. */
+  let lobbyGameStarted = false;
+  // The Menu's return request, its confirmation and the banner. The module
+  // owns the reason beside the button, so it is never a dead control.
+  const returnUi = createReturnToLobbyUi(document, {
+    send: sendCommand,
+    onDebug: (text) => logLobbyStep(text),
+    roomKind: () => {
+      if (latestRoomKind === "test" || latestRoomKind === "dev") return latestRoomKind;
+      return roomKind;
+    },
+    inLobbyGame: () => lobbyGameStarted,
+    connected: () => socket?.readyState === WebSocket.OPEN,
+    onOpen: () => {
+      menuPanel.hidden = true;
+      menuButton.setAttribute("aria-expanded", "false");
+      scheduleScreenLayout();
+    },
+  });
   let bordersVisible = layoutDebug;
   let layoutIssueCount = 0;
   let layoutAuditFrame = 0;
@@ -7690,9 +7715,31 @@ async function start(): Promise<void> {
 
     // 4B: the lobby, the waiting card and takeover questions are not world state.
     if (lobbyUi?.handleMessage(message)) {
+      if (type === "gameStarted") {
+        lobbyGameStarted = true;
+        returnUi.refresh();
+      }
       if (type === "gameStarted") setStatus("Connected");
       return;
     }
+
+    // 4B-return: the game ended for everyone and this page is back in the
+    // lobby. Drop the finished world before the lobby snapshot arrives.
+    if (type === "returnedToLobby") {
+      lobbyGameStarted = false;
+      cachedState = null;
+      pendingStateMessages = [];
+      menuPanel.hidden = true;
+      menuButton.setAttribute("aria-expanded", "false");
+      testTools.hidden = true;
+      victoryScreen.hidden = true;
+      eliminatedScreen.hidden = true;
+      setStatus("In the lobby");
+      returnUi.handleMessage(message);
+      returnUi.refresh();
+      return;
+    }
+    if (returnUi.handleMessage(message)) return;
 
     if (type === "n") {
       const text = (message as { text?: unknown }).text;
@@ -9387,7 +9434,9 @@ async function start(): Promise<void> {
     if (mapCompass.parentElement) mapCompass.hidden = true;
     scaleBar.hidden = true;
     queueButton.disabled = !selectedFleetId;
-    developerButton.hidden = roomKind === "normal";
+    // A normal lobby game keeps the Developer sheet reachable so one human can
+    // fake a return request; every other room keeps it as before.
+    developerButton.hidden = roomKind === "normal" && !lobbyGameStarted;
     refreshContextActions();
 
     const selectedEnemy = selectedEnemyId ? ships.get(selectedEnemyId) : null;
@@ -10580,6 +10629,7 @@ async function start(): Promise<void> {
     menuPanel.hidden = !menuPanel.hidden;
     menuButton.setAttribute("aria-expanded", String(!menuPanel.hidden));
     if (!menuPanel.hidden) closeTestTools();
+    returnUi.refresh();
     scheduleScreenLayout();
   });
   menuClose.addEventListener("click", () => {
@@ -10601,6 +10651,7 @@ async function start(): Promise<void> {
     menuPanel.hidden = false;
     menuButton.setAttribute("aria-expanded", "true");
     testTools.hidden = true;
+    returnUi.refresh();
     scheduleScreenLayout();
   }
   dockMenuButton.addEventListener("click", showMenuPanel);
@@ -10749,6 +10800,11 @@ async function start(): Promise<void> {
     scheduleScreenLayout();
   });
   developerButton.addEventListener("click", () => testToolsButton.click());
+  testFakeReturn.addEventListener("click", () => {
+    // 4B-return: one human can test the banner without a second captain. The
+    // sheet stays open, exactly as it must when a real request arrives.
+    returnUi.showFakeRequest();
+  });
   resignButton.addEventListener("click", openResignSheet);
   resignCancel.addEventListener("click", closeResignSheet);
   resignConfirm.addEventListener("click", sendResign);

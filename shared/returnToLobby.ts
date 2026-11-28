@@ -1,13 +1,16 @@
 // 4B-return: asking every captain to go back to the lobby together.
 //
-// One request is open at a time. The captain who asks does not vote; every
-// other connected human player must agree. A disconnected player is skipped
-// rather than blocking the vote, and an eliminated player is still a connected
-// human, so they answer like everyone else. AI players never appear here
-// because the caller only lists real lobby captains.
+// One request is open at a time. The captain who asks counts as agreed; every
+// other connected human player must press Agree. Nobody is ever counted as
+// agreed because of a timeout, a missing connection or an unknown player: the
+// voter list is fixed when the request opens, and only an explicit Agree from
+// each listed captain passes it. An eliminated captain is still a connected
+// human and answers like everyone else. AI players never appear here because
+// the caller only lists real lobby captains.
 //
-// The caller owns the clock and the list of connected players. This module is
-// plain TypeScript so the server rules can be tested without a room.
+// The caller owns the clock and decides which humans are connected when the
+// request opens. This module is plain TypeScript so the rules can be tested
+// without a room.
 
 import { settings } from "./settings.js";
 
@@ -26,7 +29,7 @@ export interface ReturnToLobbyRequest {
   expiresAtMs: number;
   /** The connected human players who must agree, fixed when it opened. */
   voters: string[];
-  /** Display names of the voters, for "[name] declined". */
+  /** Display names of the voters, for "[name] declined" and the banner. */
   names: Record<string, string>;
   agrees: string[];
   declinedBy: string | null;
@@ -47,6 +50,29 @@ export type ReturnToLobbyStartResult =
 export type ReturnToLobbyVoteResult =
   | { ok: true; outcome: ReturnToLobbyOutcome | "pending" }
   | { ok: false; error: string };
+
+/** One row of the requester's banner: a connected human and their answer. */
+export interface ReturnVoterRow {
+  name: string;
+  state: "agreed" | "waiting" | "declined";
+}
+
+/** The requester counts as agreed; everyone else starts as waiting. */
+export function returnVoterList(request: ReturnToLobbyRequest): ReturnVoterRow[] {
+  const rows: ReturnVoterRow[] = [{
+    name: request.requesterName,
+    state: "agreed",
+  }];
+  for (const voter of request.voters) {
+    rows.push({
+      name: request.names[voter] ?? "A captain",
+      state: request.declinedBy === voter
+        ? "declined"
+        : request.agrees.includes(voter) ? "agreed" : "waiting",
+    });
+  }
+  return rows;
+}
 
 export function newReturnToLobbyState(): ReturnToLobbyState {
   return { request: null, cooldownUntilMs: {} };
@@ -105,13 +131,11 @@ export function startReturnToLobby(
   return { ok: true, request, passed: request.voters.length === 0 };
 }
 
-function connectedAgreed(
-  request: ReturnToLobbyRequest,
-  connectedIds: ReadonlySet<string>,
-): boolean {
+/** Every listed voter agreed. A missing connection never counts as a yes. */
+function everyVoterAgreed(request: ReturnToLobbyRequest): boolean {
+  if (request.voters.length === 0) return false;
   const agreed = new Set(request.agrees);
   for (const voter of request.voters) {
-    if (!connectedIds.has(voter)) continue;
     if (!agreed.has(voter)) return false;
   }
   return true;
@@ -122,7 +146,6 @@ export function voteReturnToLobby(
   state: ReturnToLobbyState,
   playerId: string,
   agree: boolean,
-  connectedIds: ReadonlySet<string>,
   nowMs: number,
 ): ReturnToLobbyVoteResult {
   const request = state.request;
@@ -147,23 +170,23 @@ export function voteReturnToLobby(
     return { ok: true, outcome: "declined" };
   }
   request.agrees.push(playerId);
-  if (connectedAgreed(request, connectedIds)) return { ok: true, outcome: "agreed" };
+  if (everyVoterAgreed(request)) return { ok: true, outcome: "agreed" };
   return { ok: true, outcome: "pending" };
 }
 
 /**
  * The outcome the room should finish now, or null while the request is still
- * waiting. A disconnect can pass a request, so the room asks on every tick.
+ * waiting. Only the deadline ends a request that nobody declined: a captain
+ * who stops answering never turns into a yes.
  */
 export function settleReturnToLobby(
   state: ReturnToLobbyState,
-  connectedIds: ReadonlySet<string>,
   nowMs: number,
 ): ReturnToLobbyOutcome | null {
   const request = state.request;
   if (!request) return null;
   if (request.declinedBy) return "declined";
-  if (connectedAgreed(request, connectedIds)) return "agreed";
+  if (everyVoterAgreed(request)) return "agreed";
   if (nowMs >= request.expiresAtMs) return "timeout";
   return null;
 }

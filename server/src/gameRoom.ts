@@ -144,6 +144,7 @@ import {
   setLobbyFlagshipName,
   setLobbyNavy,
   setLobbyReady,
+  syncLobbyPresence,
   type Lobby,
   type LobbyResult,
 } from "@naval/shared/lobby";
@@ -160,6 +161,7 @@ import {
   finishReturnToLobby,
   newReturnToLobbyState,
   returnToLobbyResultText,
+  returnVoterList,
   settleReturnToLobby,
   startReturnToLobby,
   voteReturnToLobby,
@@ -202,8 +204,6 @@ interface RoomConnection {
   mode: "lobby" | "game" | "spectator";
   /** The world id this socket controls. Empty in the lobby. */
   playerId: string;
-  /** The lobby slot id while in the lobby. */
-  slotId: string;
 }
 
 interface TakeoverRequest {
@@ -270,6 +270,10 @@ export class GameRoom {
   private readonly storage?: LobbyStorage;
   /** The lobby for this room code, kept across a Durable Object restart. */
   private lobby: Lobby | null = null;
+  /**
+   * 4C-fix-1: the live lobby socket of each captain, by account id. This map
+   * is the only source of "Here", and its keys are the same ids as the slots.
+   */
   private readonly lobbySockets = new Map<string, WebSocket>();
   /** Logged-in non-players watching a started game, by account id. */
   private readonly spectators = new Map<string, { socket: WebSocket; name: string }>();
@@ -307,14 +311,16 @@ export class GameRoom {
             chunks: latest.chunks,
           };
         }
-        // A lobby waiting on a save must still have it after a restart, so a
-        // room that woke up in the middle of a resume can still start.
-        if (this.lobby?.savedGame) {
-          const stored = await this.readStoredSave(SAVE_LATEST_KEY);
-          if (stored.ok) this.resumeSave = stored.save;
-          else {
-            const previous = await this.readStoredSave(SAVE_PREVIOUS_KEY);
-            if (previous.ok) this.resumeSave = previous.save;
+        if (this.lobby) {
+          // A room that just woke up has no sockets, so nobody is here yet.
+          syncLobbyPresence(this.lobby, new Set());
+          if (this.lobby.savedGame) {
+            const stored = await this.readStoredSave(SAVE_LATEST_KEY);
+            if (stored.ok) this.resumeSave = stored.save;
+            else {
+              const previous = await this.readStoredSave(SAVE_PREVIOUS_KEY);
+              if (previous.ok) this.resumeSave = previous.save;
+            }
           }
         }
       });
@@ -698,14 +704,21 @@ export class GameRoom {
           } else if (lobby && lobby.startedAtMs !== null) {
             const slot = this.slotForAccount(account.userId);
             if (!slot) {
+              this.logDebug(
+                server,
+                `Connected ${account.userId.slice(0, 6)}: no slot found (this game is already running)`,
+              );
               this.enterSpectator(server, account);
             } else {
+              this.logDebug(
+                server,
+                `Connected ${account.userId.slice(0, 6)}: game slot ${slot.slice(0, 6)}`,
+              );
               this.bindConnection(server, {
                 accountId: account.userId,
                 name: account.displayName,
                 mode: "game",
                 playerId: slot,
-                slotId: "",
               });
               const response = join(slot, account.displayName, false);
               if (response.status !== 101) {
@@ -721,7 +734,6 @@ export class GameRoom {
               name: account.displayName,
               mode: "game",
               playerId: account.userId,
-              slotId: "",
             });
             const response = join(account.userId, account.displayName, false);
             if (response.status !== 101) {
@@ -766,6 +778,7 @@ export class GameRoom {
         const lobbySocket = this.lobbySockets.get(lobbyPlayer.id);
         this.lobbySockets.delete(lobbyPlayer.id);
         removeLobbyPlayer(this.lobby, lobbyPlayer.id);
+        this.syncPresence();
         this.persistLobby();
         this.broadcastLobby();
         if (lobbySocket) {
@@ -837,7 +850,6 @@ export class GameRoom {
       return new Response("That code is already in use.", { status: 409 });
     }
     this.lobby = newLobby(code, {
-      id: randomSlotId(),
       accountId: hostId,
       name: hostName,
     }, Date.now());
@@ -883,11 +895,11 @@ export class GameRoom {
     if (!connection) return;
     this.connections.delete(server);
     if (connection.mode === "lobby") {
-      if (this.lobbySockets.get(connection.slotId) === server) {
-        this.lobbySockets.delete(connection.slotId);
-      }
-      // Closing the lobby tab is leaving the lobby, so the host badge moves.
-      this.leaveLobbyPlayer(connection.slotId);
+      // A replaced tab closes its old socket. Only the captain's current
+      // socket may mark them as gone, so a captain watching the lobby is
+      // never shown as "Not here" because of a stale close.
+      if (this.lobbySockets.get(connection.accountId) !== server) return;
+      this.leaveLobbyPlayer(connection.accountId);
       return;
     }
     if (connection.mode === "spectator") {
@@ -965,19 +977,39 @@ export class GameRoom {
     }
   }
 
-  private sendLobby(socket: WebSocket, viewerSlotId: string, text?: string): void {
+  private sendLobby(socket: WebSocket, viewerAccountId: string, text?: string): void {
     if (!this.lobby) return;
+    this.syncPresence();
     this.send(socket, {
       t: "lobby",
-      lobby: lobbySnapshot(this.lobby, viewerSlotId),
+      lobby: lobbySnapshot(this.lobby, viewerAccountId),
       text: text ?? undefined,
     });
   }
 
+  /** Mirror the live lobby sockets onto every saved-game slot. */
+  private syncPresence(): void {
+    if (!this.lobby) return;
+    syncLobbyPresence(this.lobby, new Set(this.lobbySockets.keys()));
+  }
+
+  /** One line for the browser's Debug log. Account ids are shortened. */
+  private logDebug(socket: WebSocket | undefined, text: string): void {
+    console.log(`[room ${this.lobby?.code ?? this.world.roomCode}] ${text}`);
+    if (socket) this.send(socket, { t: "debug", text });
+  }
+
+  /** A debug line every connected page can read. */
+  private logDebugToAll(text: string): void {
+    console.log(`[room ${this.lobby?.code ?? this.world.roomCode}] ${text}`);
+    for (const socket of this.connections.keys()) this.send(socket, { t: "debug", text });
+  }
+
   private broadcastLobby(): void {
     if (!this.lobby) return;
-    for (const [slotId, socket] of this.lobbySockets) {
-      this.sendLobby(socket, slotId);
+    this.syncPresence();
+    for (const [accountId, socket] of this.lobbySockets) {
+      this.sendLobby(socket, accountId);
     }
   }
 
@@ -985,15 +1017,19 @@ export class GameRoom {
   private enterLobby(server: WebSocket, account: { userId: string; displayName: string }): void {
     const lobby = this.lobby;
     if (!lobby) return;
+    const short = account.userId.slice(0, 6);
     let player = lobbyPlayerForAccount(lobby, account.userId);
     if (!player) {
       if (lobby.savedGame) {
         // 4C: a stranger needs the host's approval before taking a slot.
+        this.logDebug(
+          server,
+          `Connected ${short}: no slot found (not an original captain of saved game ${lobby.code})`,
+        );
         this.waitForSavedSlot(server, { userId: account.userId, displayName: account.displayName });
         return;
       }
       const result = addLobbyPlayer(lobby, {
-        id: randomSlotId(),
         accountId: account.userId,
         name: account.displayName,
       });
@@ -1009,9 +1045,9 @@ export class GameRoom {
       player = lobbyPlayerForAccount(lobby, account.userId);
     }
     if (!player) return;
-    player.present = true;
-    const previous = this.lobbySockets.get(player.id);
-    this.lobbySockets.set(player.id, server);
+    this.logDebug(server, `Connected ${short}: slot ${player.id.slice(0, 6)} (${player.name})`);
+    const previous = this.lobbySockets.get(account.userId);
+    this.lobbySockets.set(account.userId, server);
     if (previous && previous !== server) {
       try {
         previous.close(TAKEN_OVER_CLOSE_CODE, "another tab");
@@ -1024,12 +1060,11 @@ export class GameRoom {
       name: account.displayName,
       mode: "lobby",
       playerId: "",
-      slotId: player.id,
     });
     this.emptySinceMs = null;
     void this.storage?.delete("lobbyEmptySince");
     this.persistLobby();
-    this.reportDirectory("lobby", lobby.players.length);
+    this.reportDirectory("lobby", lobby.players.filter((row) => row.present !== false).length);
     this.sendLobby(server, player.id);
     this.broadcastLobby();
   }
@@ -1042,7 +1077,7 @@ export class GameRoom {
   ): boolean {
     if (!result.ok) {
       if (id) this.send(socket, { t: "ack", id, ok: false, text: result.error });
-      this.sendLobby(socket, connection.slotId, result.error);
+      this.sendLobby(socket, connection.accountId, result.error);
       return false;
     }
     if (id) this.send(socket, { t: "ack", id, ok: true });
@@ -1066,11 +1101,12 @@ export class GameRoom {
       this.send(server, { t: "lobbyError", text: "This lobby has closed." });
       return;
     }
-    const player = findLobbyPlayer(lobby, connection.slotId);
+    const player = findLobbyPlayer(lobby, connection.accountId);
     if (!player) {
       this.send(server, { t: "lobbyError", text: "You are not in this lobby." });
       return;
     }
+    this.syncPresence();
 
     if (order.t === "takeoverAnswer") {
       // 4C: the host answers a stranger's request from the lobby, not a game.
@@ -1084,64 +1120,59 @@ export class GameRoom {
     }
     if (order.t === "lobbyNavy") {
       this.finishLobbyAction(server, connection, id,
-        setLobbyNavy(lobby, connection.slotId, typeof order.navy === "string" ? order.navy : ""));
+        setLobbyNavy(lobby, connection.accountId, typeof order.navy === "string" ? order.navy : ""));
       return;
     }
     if (order.t === "lobbyFlagship") {
       this.finishLobbyAction(server, connection, id,
-        setLobbyFlagshipName(lobby, connection.slotId, typeof order.name === "string" ? order.name : ""));
+        setLobbyFlagshipName(lobby, connection.accountId, typeof order.name === "string" ? order.name : ""));
       return;
     }
     if (order.t === "lobbyReady") {
       this.finishLobbyAction(server, connection, id,
-        setLobbyReady(lobby, connection.slotId, order.ready !== false));
+        setLobbyReady(lobby, connection.accountId, order.ready !== false));
       return;
     }
     if (order.t === "lobbyLeave") {
-      this.lobbySockets.delete(connection.slotId);
-      this.leaveLobbyPlayer(connection.slotId);
+      this.leaveLobbyPlayer(connection.accountId);
       this.send(server, { t: "lobbyLeft" });
       if (id) this.send(server, { t: "ack", id, ok: true });
       return;
     }
     if (order.t === "lobbyKick") {
-      if (!isLobbyHost(lobby, connection.slotId)) {
+      // 4C-fix-1: the host removes a captain by account id, in both kinds of
+      // lobby. A saved game keeps the original slot as missing.
+      if (!isLobbyHost(lobby, connection.accountId)) {
         this.finishLobbyAction(server, connection, id, {
           ok: false, error: "Only the host can remove players.",
         });
         return;
       }
-      if (lobby.savedGame) {
-        this.finishLobbyAction(server, connection, id, {
-          ok: false, error: "A saved game keeps its original captains.",
-        });
-        return;
-      }
-      const target = typeof order.player === "string" ? order.player : "";
-      if (!target || target === connection.slotId) {
+      const target = typeof order.player === "string" ? order.player.slice(0, 40) : "";
+      if (!target || target === connection.accountId) {
         this.finishLobbyAction(server, connection, id, {
           ok: false, error: "The host cannot remove themselves. Use Leave.",
         });
         return;
       }
-      const kicked = this.lobbySockets.get(target);
-      this.lobbySockets.delete(target);
-      if (!removeLobbyPlayer(lobby, target)) {
+      if (!findLobbyPlayer(lobby, target)) {
         this.finishLobbyAction(server, connection, id, {
           ok: false, error: "That player is not in the lobby.",
         });
         return;
       }
+      const kicked = this.lobbySockets.get(target);
       if (kicked) {
-        this.send(kicked, { t: "lobbyKicked", text: "The host removed you from the lobby." });
+        this.send(kicked, { t: "lobbyKicked", text: "The host removed you from the lobby" });
         try {
           kicked.close(LOBBY_CLOSED_CLOSE_CODE, "Removed by the host");
         } catch {
           // The socket may already be closing.
         }
       }
+      this.leaveLobbyPlayer(target);
       this.finishLobbyAction(server, connection, id, { ok: true });
-      this.reportDirectory("lobby", lobby.players.length);
+      this.reportDirectory("lobby", lobby.players.filter((row) => row.present !== false).length);
       return;
     }
     if (order.t === "lobbySettings") {
@@ -1151,7 +1182,7 @@ export class GameRoom {
       return;
     }
     if (order.t === "lobbyStart") {
-      if (!isLobbyHost(lobby, connection.slotId)) {
+      if (!isLobbyHost(lobby, connection.accountId)) {
         this.finishLobbyAction(server, connection, id, {
           ok: false, error: "Only the host can start the game.",
         });
@@ -1171,23 +1202,25 @@ export class GameRoom {
     }
   }
 
-  /** Leave a lobby, moving the host badge to the next player. */
-  private leaveLobbyPlayer(slotId: string): void {
+  /** Leave a lobby. A saved game keeps the slot; a fresh lobby frees it. */
+  private leaveLobbyPlayer(accountId: string): void {
     const lobby = this.lobby;
     if (!lobby || lobby.startedAtMs !== null) return;
+    this.lobbySockets.delete(accountId);
+    this.syncPresence();
     if (lobby.savedGame) {
       // 4C: an original captain keeps their slot while away; they are simply
       // shown as missing, which is what holds the start button.
-      const player = findLobbyPlayer(lobby, slotId);
+      const player = findLobbyPlayer(lobby, accountId);
       if (!player) return;
-      player.present = false;
       player.ready = false;
+      this.syncPresence();
       this.persistLobby();
       this.reportDirectory("lobby", lobby.players.filter((row) => row.present !== false).length);
       this.broadcastLobby();
       return;
     }
-    if (!removeLobbyPlayer(lobby, slotId)) return;
+    if (!removeLobbyPlayer(lobby, accountId)) return;
     this.persistLobby();
     if (lobby.players.length === 0) {
       this.scheduleLobbyDiscard();
@@ -1226,8 +1259,8 @@ export class GameRoom {
     for (const player of lobby.players) {
       this.slotAccounts.set(player.accountId, player.accountId);
     }
-    for (const [slotId, socket] of [...this.lobbySockets]) {
-      const player = findLobbyPlayer(lobby, slotId);
+    for (const [accountId, socket] of [...this.lobbySockets]) {
+      const player = findLobbyPlayer(lobby, accountId);
       if (!player) continue;
       const connection = this.connections.get(socket);
       if (connection) {
@@ -1256,28 +1289,33 @@ export class GameRoom {
 
   // ---- 4B-return: everyone goes back to the lobby together ---------------
 
-  /** The other connected human captains of this lobby, in lobby order. */
-  private connectedReturnVoters(requesterId: string): Array<{ id: string; name: string }> {
+  /**
+   * 4C-fix-1: the connected humans a vote counts, taken from the live game
+   * connections by account id. A connection the room cannot match to a
+   * lobby captain is returned separately, so the vote fails in the open
+   * instead of passing over someone it cannot reach.
+   */
+  private liveHumans(): {
+    here: Array<{ id: string; name: string }>;
+    unreachable: Array<{ name: string }>;
+  } {
     const lobby = this.lobby;
-    if (!lobby) return [];
-    const voters: Array<{ id: string; name: string }> = [];
-    for (const player of lobby.players) {
-      if (player.accountId === requesterId) continue;
-      if (!this.sockets.get(player.accountId)) continue;
-      voters.push({ id: player.accountId, name: player.name });
+    const here: Array<{ id: string; name: string }> = [];
+    const unreachable: Array<{ name: string }> = [];
+    if (!lobby) return { here, unreachable };
+    const seen = new Set<string>();
+    for (const connection of this.connections.values()) {
+      if (connection.mode !== "game") continue;
+      const player = lobbyPlayerForAccount(lobby, connection.accountId);
+      if (!player) {
+        unreachable.push({ name: connection.name || "an unknown player" });
+        continue;
+      }
+      if (seen.has(player.id)) continue;
+      seen.add(player.id);
+      here.push({ id: player.id, name: player.name });
     }
-    return voters;
-  }
-
-  /** Every connected human captain, used to skip absent voters. */
-  private connectedHumanIds(): Set<string> {
-    const ids = new Set<string>();
-    const lobby = this.lobby;
-    if (!lobby) return ids;
-    for (const player of lobby.players) {
-      if (this.sockets.get(player.accountId)) ids.add(player.accountId);
-    }
-    return ids;
+    return { here, unreachable };
   }
 
   /** Start or answer a return-to-lobby request. Orders never leak here. */
@@ -1293,17 +1331,29 @@ export class GameRoom {
       return;
     }
     const now = Date.now();
+    const { here, unreachable } = this.liveHumans();
+    const requester = lobby.players.find((row) => row.accountId === playerId) ?? null;
     if (type === "returnToLobby") {
-      const player = lobby.players.find((row) => row.accountId === playerId);
-      if (!player) {
+      if (!requester) {
         ack(false, "You are not in this game's lobby.");
         return;
       }
+      // The vote only counts captains the room can really reach.
+      if (unreachable.length > 0) {
+        const text = `Could not reach ${unreachable[0]!.name}`;
+        this.logDebug(
+          this.sockets.get(playerId),
+          `Return asked by ${requester.name}: ${text}. The vote did not pass.`,
+        );
+        ack(false, text);
+        return;
+      }
+      const voters = here.filter((row) => row.id !== playerId);
       const started = startReturnToLobby(this.returnState, {
         id: randomSlotId(),
         requesterId: playerId,
-        requesterName: player.name,
-        voters: this.connectedReturnVoters(playerId),
+        requesterName: requester.name,
+        voters,
       }, now);
       if (!started.ok) {
         ack(false, started.error);
@@ -1312,16 +1362,25 @@ export class GameRoom {
       ack(true);
       const request = started.request;
       if (started.passed) {
-        // One connected human: no vote, return at once.
+        // Exactly one connected human: there is nobody to ask.
+        this.logDebug(
+          this.sockets.get(playerId),
+          `Return asked by ${requester.name}: no other captain is connected, so the vote was skipped.`,
+        );
         this.closeReturnRequest("agreed");
         return;
       }
+      const asked = request.voters
+        .map((voter) => request.names[voter] ?? "A captain")
+        .join(", ");
+      this.logDebugToAll(`Return asked by ${requester.name}. Asked: ${asked}.`);
       const asker = this.sockets.get(playerId);
       if (asker) {
         this.send(asker, {
           t: "returnSent",
           requesterName: request.requesterName,
           expiresAtMs: request.expiresAtMs,
+          voters: returnVoterList(request),
         });
       }
       for (const voter of request.voters) {
@@ -1339,22 +1398,23 @@ export class GameRoom {
       return;
     }
 
-    const voted = voteReturnToLobby(
-      this.returnState,
-      playerId,
-      agree,
-      this.connectedHumanIds(),
-      now,
-    );
+    const name = this.returnState.request?.names[playerId] ??
+      this.world.playerRecords.get(playerId)?.name ?? "A captain";
+    const voted = voteReturnToLobby(this.returnState, playerId, agree, now);
     if (!voted.ok) {
       ack(false, voted.error);
       return;
     }
     ack(true);
-    const name = this.returnState.request?.names[playerId] ??
-      this.world.playerRecords.get(playerId)?.name ?? "A captain";
+    this.logDebugToAll(`${name} ${agree ? "agreed" : "declined"} to return to the lobby.`);
     for (const [, socket] of this.sockets.entries()) {
       this.send(socket, { t: "returnVote", name, agree });
+    }
+    const open = this.returnState.request;
+    const asker = open ? this.sockets.get(open.requesterId) : undefined;
+    if (open && asker) {
+      // The requester sees every asked captain's live answer.
+      this.send(asker, { t: "returnBanner", voters: returnVoterList(open) });
     }
     if (voted.outcome !== "pending") this.closeReturnRequest(voted.outcome);
   }
@@ -1364,6 +1424,17 @@ export class GameRoom {
     const request = finishReturnToLobby(this.returnState, outcome, Date.now());
     if (!request) return;
     const text = returnToLobbyResultText(request, outcome);
+    const waiting = returnVoterList(request)
+      .filter((row) => row.state === "waiting")
+      .map((row) => row.name);
+    const why = outcome === "agreed"
+      ? request.voters.length === 0
+        ? "only one captain was connected, so no vote was needed"
+        : "every captain who was asked agreed"
+      : outcome === "declined"
+        ? `${request.names[request.declinedBy ?? ""] ?? "A captain"} declined`
+        : `no answer in time from ${waiting.join(", ") || "the other captains"}`;
+    this.logDebugToAll(`Return to lobby ${outcome}: ${why}.`);
     const agreed = outcome === "agreed";
     const cooldownUntilMs = agreed
       ? 0
@@ -1402,10 +1473,9 @@ export class GameRoom {
       if (connection) {
         connection.mode = "lobby";
         connection.playerId = "";
-        connection.slotId = player.id;
       }
       this.sockets.remove(player.accountId, socket);
-      this.lobbySockets.set(player.id, socket);
+      this.lobbySockets.set(player.accountId, socket);
       this.send(socket, { t: "returnedToLobby", code });
     }
     this.streams.clear();
@@ -1763,7 +1833,6 @@ export class GameRoom {
       name: account.displayName,
       mode: "spectator",
       playerId: "",
-      slotId: "",
     });
     const free = this.freeTakeoverSlot();
     this.send(server, {
@@ -1865,7 +1934,6 @@ export class GameRoom {
       name: account.displayName,
       mode: "spectator",
       playerId: "",
-      slotId: "",
     });
     const missing = missingSavedPlayers(lobby)[0];
     this.send(server, {
@@ -1934,16 +2002,19 @@ export class GameRoom {
     const slot = findLobbyPlayer(lobby, request.targetSlot);
     if (!slot || !watcher) return;
     this.spectators.delete(request.accountId);
+    // The slot keeps its navy and flagship name but changes hands, and the
+    // slot id (an account id) follows the new owner.
+    this.lobbySockets.delete(slot.id);
+    slot.id = request.accountId;
     slot.accountId = request.accountId;
     slot.name = request.name;
-    slot.present = true;
     slot.ready = false;
     this.lobbySockets.set(slot.id, watcher.socket);
+    this.syncPresence();
     const connection = this.connections.get(watcher.socket);
     if (connection) {
       connection.mode = "lobby";
       connection.playerId = "";
-      connection.slotId = slot.id;
     }
     this.persistLobby();
     this.broadcastLobby();
@@ -2060,12 +2131,9 @@ export class GameRoom {
         void this.saveNow();
       }
     }
-    // A return-to-lobby vote can pass because a voter left, or run out of time.
-    const returnOutcome = settleReturnToLobby(
-      this.returnState,
-      this.connectedHumanIds(),
-      now,
-    );
+    // Only a deadline or a decline ends a request: a missing connection never
+    // turns into an Agree.
+    const returnOutcome = settleReturnToLobby(this.returnState, now);
     if (returnOutcome) this.closeReturnRequest(returnOutcome);
     this.ticks += 1;
     const regular = this.ticks % broadcastEvery === 0;

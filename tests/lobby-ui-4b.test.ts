@@ -257,6 +257,13 @@ test("navy limits, host-only controls and takeover messages show their reasons",
   assert.ok(remove);
   assert.equal(remove.disabled, false);
   remove.click();
+  // 4C-fix-1: Remove asks first; only Confirm sends the order.
+  assert.equal(document.getElementById("lobby-remove-confirm")!.hidden, false);
+  assert.equal(
+    document.getElementById("lobby-remove-question")!.textContent,
+    "Remove Captain Bob from the lobby?",
+  );
+  document.getElementById("lobby-remove-yes")!.click();
   assert.deepEqual(plain(harness.sent.at(-1)), { t: "lobbyKick", player: "p2" });
 
   // A non-host keeps every button visible, disabled with the reason.

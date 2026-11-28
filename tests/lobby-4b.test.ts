@@ -216,7 +216,7 @@ async function roomHarness() {
 }
 
 function lobbyFor(code: string, hostName = "Captain Anne"): Lobby {
-  return newLobby(code, { id: "slot-host", accountId: ANNE, name: hostName }, 1_000);
+  return newLobby(code, { id: ANNE, accountId: ANNE, name: hostName }, 1_000);
 }
 
 // ---- join codes -----------------------------------------------------------
@@ -294,87 +294,88 @@ test("the directory keeps active codes unique and releases them", async () => {
 
 test("a navy takes at most two players and only before ready", () => {
   const lobby = lobbyFor("ABCDE");
-  assert.equal(addLobbyPlayer(lobby, { id: "slot-bob", accountId: BOB, name: "Captain Bob" }).ok, true);
-  assert.equal(addLobbyPlayer(lobby, { id: "slot-carol", accountId: CAROL, name: "Captain Carol" }).ok, true);
+  assert.equal(addLobbyPlayer(lobby, { id: BOB, accountId: BOB, name: "Captain Bob" }).ok, true);
+  assert.equal(addLobbyPlayer(lobby, { id: CAROL, accountId: CAROL, name: "Captain Carol" }).ok, true);
 
-  assert.equal(setLobbyNavy(lobby, "slot-bob", "British").ok, true);
-  assert.equal(setLobbyNavy(lobby, "slot-carol", "British").ok, true);
-  const third = setLobbyNavy(lobby, "slot-host", "British");
+  assert.equal(setLobbyNavy(lobby, BOB, "British").ok, true);
+  assert.equal(setLobbyNavy(lobby, CAROL, "British").ok, true);
+  const third = setLobbyNavy(lobby, ANNE, "British");
   assert.equal(third.ok, false);
   assert.match((third as { error: string }).error, /already has 2 players/);
 
-  assert.equal(setLobbyFlagshipName(lobby, "slot-bob", "Victory").ok, true);
-  assert.equal(setLobbyReady(lobby, "slot-bob", true).ok, true);
-  const change = setLobbyNavy(lobby, "slot-bob", "French");
+  assert.equal(setLobbyFlagshipName(lobby, BOB, "Victory").ok, true);
+  assert.equal(setLobbyReady(lobby, BOB, true).ok, true);
+  const change = setLobbyNavy(lobby, BOB, "French");
   assert.equal(change.ok, false);
   assert.match((change as { error: string }).error, /Not ready/);
-  const rename = setLobbyFlagshipName(lobby, "slot-bob", "Temeraire");
+  const rename = setLobbyFlagshipName(lobby, BOB, "Temeraire");
   assert.equal(rename.ok, false);
   assert.match((rename as { error: string }).error, /Not ready/);
-  assert.equal(setLobbyReady(lobby, "slot-bob", false).ok, true);
-  assert.equal(setLobbyNavy(lobby, "slot-bob", "French").ok, true);
+  assert.equal(setLobbyReady(lobby, BOB, false).ok, true);
+  assert.equal(setLobbyNavy(lobby, BOB, "French").ok, true);
 });
 
 test("ready and start gating give a readable reason in order", () => {
   const lobby = lobbyFor("ABCDE");
-  addLobbyPlayer(lobby, { id: "slot-bob", accountId: BOB, name: "Captain Bob" });
+  addLobbyPlayer(lobby, { id: BOB, accountId: BOB, name: "Captain Bob" });
 
   assert.equal(lobbyStartReason(lobby), "Every player needs a navy.");
   assert.equal(canStartLobby(lobby), false);
 
-  assert.equal(setLobbyNavy(lobby, "slot-host", "British").ok, true);
-  assert.equal(setLobbyNavy(lobby, "slot-bob", "French").ok, true);
+  assert.equal(setLobbyNavy(lobby, ANNE, "British").ok, true);
+  assert.equal(setLobbyNavy(lobby, BOB, "French").ok, true);
   assert.equal(lobbyStartReason(lobby), "Every player must be ready.");
 
-  assert.equal(setLobbyReady(lobby, "slot-host", true).ok, false, "no flagship name yet");
-  assert.equal(setLobbyFlagshipName(lobby, "slot-host", "Victory").ok, true);
-  assert.equal(setLobbyFlagshipName(lobby, "slot-bob", "Soleil").ok, true);
-  assert.equal(setLobbyReady(lobby, "slot-host", true).ok, true);
+  assert.equal(setLobbyReady(lobby, ANNE, true).ok, false, "no flagship name yet");
+  assert.equal(setLobbyFlagshipName(lobby, ANNE, "Victory").ok, true);
+  assert.equal(setLobbyFlagshipName(lobby, BOB, "Soleil").ok, true);
+  assert.equal(setLobbyReady(lobby, ANNE, true).ok, true);
   assert.equal(lobbyStartReason(lobby), "Every player must be ready.");
-  assert.equal(setLobbyReady(lobby, "slot-bob", true).ok, true);
+  assert.equal(setLobbyReady(lobby, BOB, true).ok, true);
   assert.equal(lobbyStartReason(lobby), "");
   assert.equal(canStartLobby(lobby), true);
 
   // One navy is not enough at the design value of 2.
-  assert.equal(setLobbyNavy(lobby, "slot-bob", "British").ok, false, "navy is full");
+  assert.equal(setLobbyNavy(lobby, BOB, "British").ok, false, "navy is full");
 });
 
 test("flagship names are 2 to 24 characters and unique without case", () => {
   const lobby = lobbyFor("ABCDE");
-  addLobbyPlayer(lobby, { id: "slot-bob", accountId: BOB, name: "Captain Bob" });
-  assert.match(flagshipNameError(lobby, "slot-host", "A") ?? "", /2 to 24/);
-  assert.match(flagshipNameError(lobby, "slot-host", "x".repeat(25)) ?? "", /2 to 24/);
-  assert.equal(setLobbyFlagshipName(lobby, "slot-host", "Victory").ok, true);
-  assert.equal(flagshipNameError(lobby, "slot-bob", "vIcToRy"), "That flagship name is already taken.");
-  assert.equal(setLobbyFlagshipName(lobby, "slot-bob", "VICTORY").ok, false);
-  assert.equal(setLobbyFlagshipName(lobby, "slot-bob", "Temeraire").ok, true);
+  addLobbyPlayer(lobby, { id: BOB, accountId: BOB, name: "Captain Bob" });
+  assert.match(flagshipNameError(lobby, ANNE, "A") ?? "", /2 to 24/);
+  assert.match(flagshipNameError(lobby, ANNE, "x".repeat(25)) ?? "", /2 to 24/);
+  assert.equal(setLobbyFlagshipName(lobby, ANNE, "Victory").ok, true);
+  assert.equal(flagshipNameError(lobby, BOB, "vIcToRy"), "That flagship name is already taken.");
+  assert.equal(setLobbyFlagshipName(lobby, BOB, "VICTORY").ok, false);
+  assert.equal(setLobbyFlagshipName(lobby, BOB, "Temeraire").ok, true);
 });
 
 test("the host badge passes to the next player and the host can remove a captain", () => {
   const lobby = lobbyFor("ABCDE");
-  addLobbyPlayer(lobby, { id: "slot-bob", accountId: BOB, name: "Captain Bob" });
-  addLobbyPlayer(lobby, { id: "slot-carol", accountId: CAROL, name: "Captain Carol" });
-  assert.equal(lobby.hostId, "slot-host");
-  assert.equal(removeLobbyPlayer(lobby, "slot-host"), true);
-  assert.equal(lobby.hostId, "slot-bob");
-  assert.deepEqual(lobby.players.map((player) => player.id), ["slot-bob", "slot-carol"]);
-  assert.equal(removeLobbyPlayer(lobby, "slot-bob"), true);
-  assert.equal(lobby.hostId, "slot-carol");
+  addLobbyPlayer(lobby, { id: BOB, accountId: BOB, name: "Captain Bob" });
+  addLobbyPlayer(lobby, { id: CAROL, accountId: CAROL, name: "Captain Carol" });
+  assert.equal(lobby.hostId, ANNE);
+  assert.equal(removeLobbyPlayer(lobby, ANNE), true);
+  assert.equal(lobby.hostId, BOB);
+  assert.deepEqual(lobby.players.map((player) => player.id), [BOB, CAROL]);
+  assert.equal(removeLobbyPlayer(lobby, BOB), true);
+  assert.equal(lobby.hostId, CAROL);
 });
 
-test("the lobby snapshot carries no account ids, usernames or tokens", () => {
+test("the lobby snapshot uses the account id as the one slot id and leaks nothing else", () => {
   const lobby = lobbyFor("ABCDE");
-  addLobbyPlayer(lobby, { id: "slot-bob", accountId: BOB, name: "Captain Bob" });
-  setLobbyNavy(lobby, "slot-bob", "French");
-  setLobbyFlagshipName(lobby, "slot-bob", "Soleil");
-  setLobbyReady(lobby, "slot-bob", true);
-  const snapshot = lobbySnapshot(lobby, "slot-bob");
+  addLobbyPlayer(lobby, { id: BOB, accountId: BOB, name: "Captain Bob" });
+  setLobbyNavy(lobby, BOB, "French");
+  setLobbyFlagshipName(lobby, BOB, "Soleil");
+  setLobbyReady(lobby, BOB, true);
+  const snapshot = lobbySnapshot(lobby, BOB);
   const text = JSON.stringify(snapshot);
-  assert.equal(text.includes(ANNE), false, "no account ids");
-  assert.equal(text.includes(BOB), false, "no account ids");
+  // 4C-fix-1: slots, connections and votes share the account id, so the
+  // snapshot's row ids are those ids. No username, token or email travels.
+  assert.deepEqual(snapshot.players.map((player) => player.id), [ANNE, BOB]);
   assert.equal(/accountId|username|token|email/i.test(text), false);
-  assert.equal(snapshot.you, "slot-bob");
-  assert.equal(snapshot.players.find((player) => player.id === "slot-bob")?.ready, true);
+  assert.equal(snapshot.you, BOB);
+  assert.equal(snapshot.players.find((player) => player.id === BOB)?.ready, true);
 });
 
 // ---- world start ----------------------------------------------------------
@@ -459,7 +460,10 @@ test("the room serves the lobby, starts two navies and passes the host badge", a
     assert.ok(anneLobby?.lobby);
     assert.equal(anneLobby.lobby.players.length, 3);
     assert.equal(anneLobby.lobby.startReason, "Every player needs a navy.");
-    assert.equal(JSON.stringify(anneLobby).includes(ANNE), false, "no account ids in the message");
+    // 4C-fix-1: the row id a page sees is the account id, the one slot id.
+    assert.equal(JSON.stringify(anneLobby).includes(ANNE), true);
+    assert.equal(/accountId|token|username|email/i.test(JSON.stringify(anneLobby)), false,
+      "no username, token or email travels with a lobby snapshot");
 
     const anneSlot = harness.room.world; // keep the type visible; slots arrive below
     void anneSlot;

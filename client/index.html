@@ -429,6 +429,15 @@
         <button class="btn" id="lobby-copy" type="button">Copy</button>
       </div>
       <p class="online-message" id="lobby-message" role="status"></p>
+      <!-- 4C-fix-1: Remove asks first. The sheet never hides the lobby. -->
+      <section class="lobby-remove-confirm" id="lobby-remove-confirm" role="dialog"
+        aria-labelledby="lobby-remove-question" hidden>
+        <p class="lobby-remove-question" id="lobby-remove-question">Remove this captain from the lobby?</p>
+        <div class="lobby-remove-actions">
+          <button class="btn btn-seal" id="lobby-remove-yes" type="button">Confirm</button>
+          <button class="btn" id="lobby-remove-no" type="button">Cancel</button>
+        </div>
+      </section>
       <p class="lobby-saved" id="lobby-saved-badge" hidden>Saved game</p>
       <p class="lobby-saved-detail" id="lobby-saved-detail" hidden></p>
 
@@ -1430,6 +1439,8 @@
          replaces the page, so nothing the captain was reading is wiped. -->
     <section class="return-banner paper" id="return-lobby-banner" role="status" aria-live="polite" hidden>
       <p class="return-banner-text" id="return-lobby-banner-text"></p>
+      <!-- 4C-fix-1: every connected captain and their live answer. -->
+      <ul class="return-banner-voters" id="return-lobby-voters" hidden></ul>
       <span class="return-banner-countdown" id="return-lobby-countdown"></span>
       <div class="return-banner-actions" id="return-lobby-banner-actions">
         <button class="btn btn-seal" id="return-lobby-agree" type="button">Agree</button>

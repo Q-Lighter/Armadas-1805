@@ -3,10 +3,10 @@
 // browser. The server re-checks every one of these rules; the browser only
 // uses the same functions to show a disabled button and its reason.
 //
-// Nothing here knows about Supabase accounts. A lobby stores an account id
-// beside each captain so the server can recognise a returning player, but the
-// snapshot sent to the browser contains only lobby-local slot ids, display
-// names, navies, flagship names, ready flags and the host badge.
+// 4C-fix-1: a lobby slot's id IS the captain's Supabase account id. Lobby
+// slots, saved-game slots, the live connection, the Here / Not here display
+// and return-to-lobby votes all use that one id, so a returning captain is
+// always matched to their own slot. There is no second, lobby-local id.
 
 import { settings } from "./settings.js";
 import { NAVY_IDS, type NavyId } from "./navies.js";
@@ -17,15 +17,18 @@ export const JOIN_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const JOIN_CODE_PATTERN = /^[A-HJKMNP-Z2-9]{5}$/;
 
 export interface LobbyPlayer {
-  /** A lobby-local slot id. It is never the account id. */
+  /** The captain's account id. This is the only slot id there is. */
   id: string;
-  /** Server-only account identity. Never leaves the server. */
+  /** The same account id, kept for code that reads identity explicitly. */
   accountId: string;
   name: string;
   navy: NavyId | null;
   flagshipName: string;
   ready: boolean;
-  /** 4C: false while a saved game's original captain has not arrived. */
+  /**
+   * 4C: true while this captain's own connection is live. The server writes
+   * it from the real socket map (syncLobbyPresence), never from a timer.
+   */
   present?: boolean;
 }
 
@@ -105,14 +108,14 @@ export function makeJoinCode(random: () => number): string {
 
 export function newLobby(
   code: string,
-  host: { id: string; accountId: string; name: string },
+  host: { id?: string; accountId: string; name: string },
   nowMs: number,
 ): Lobby {
   return {
     code: code.toUpperCase(),
-    hostId: host.id,
+    hostId: host.accountId,
     players: [{
-      id: host.id,
+      id: host.accountId,
       accountId: host.accountId,
       name: host.name,
       navy: null,
@@ -148,8 +151,10 @@ export function newSavedLobby(
   },
   nowMs: number,
 ): Lobby {
-  const players: LobbyPlayer[] = save.players.map((player, index) => ({
-    id: `saved-${index + 1}`,
+  const players: LobbyPlayer[] = save.players.map((player) => ({
+    // The account id is the slot id, so a captain who logs in again lands on
+    // their own row instead of a fresh one.
+    id: player.accountId,
     accountId: player.accountId,
     name: player.name,
     navy: player.navy,
@@ -172,6 +177,18 @@ export function newSavedLobby(
       originalIds: save.players.map((player) => player.accountId),
     },
   };
+}
+
+/**
+ * 4C-fix-1: mark who is really connected. `here` holds account ids, the same
+ * ids as the slots, so a replaced tab or a stale close cannot mark a captain
+ * who is sitting in the lobby as absent.
+ */
+export function syncLobbyPresence(lobby: Lobby, here: ReadonlySet<string>): void {
+  if (!lobby.savedGame) return;
+  for (const player of lobby.players) {
+    player.present = here.has(player.id);
+  }
 }
 
 /** 4C: the original captains of a saved game who have not arrived yet. */
@@ -201,7 +218,7 @@ export function navyCount(lobby: Lobby, navy: NavyId, ignoreSlotId?: string): nu
 /** Add a captain to the lobby. The caller supplies a fresh slot id. */
 export function addLobbyPlayer(
   lobby: Lobby,
-  player: { id: string; accountId: string; name: string },
+  player: { id?: string; accountId: string; name: string },
 ): LobbyResult {
   if (lobby.startedAtMs !== null) return { ok: false, error: "This game has already started." };
   if (lobby.savedGame) {
@@ -211,7 +228,7 @@ export function addLobbyPlayer(
     return { ok: false, error: "This lobby is full." };
   }
   lobby.players.push({
-    id: player.id,
+    id: player.accountId,
     accountId: player.accountId,
     name: player.name,
     navy: null,
@@ -346,7 +363,10 @@ export function isLobbyHost(lobby: Lobby, slotId: string): boolean {
   return lobby.players.some((player) => player.id === slotId) && lobby.hostId === slotId;
 }
 
-/** Everything the browser may know. Account ids and tokens never appear. */
+/**
+ * Everything the browser may know. A row id is the account id, because that is
+ * the one slot id; usernames, emails and tokens never appear.
+ */
 export function lobbySnapshot(lobby: Lobby, viewerSlotId: string | null): LobbySnapshot {
   const missing = missingSavedPlayers(lobby);
   return {

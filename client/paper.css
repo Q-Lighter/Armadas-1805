@@ -5185,6 +5185,30 @@ body {
 .lobby-inline-reason { color: var(--seal); font-size: calc(0.7rem * var(--ui-scale)); }
 .lobby-remove { min-height: var(--tap); padding: 0.3rem 0.7rem; }
 
+/* 4C-fix-1: Remove asks first, in its own small sheet inside the lobby. */
+.lobby-remove-confirm {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.4rem 0 0.6rem;
+  padding: calc(0.6rem * var(--ui-scale));
+  border: 1.5px solid var(--ink);
+  background: rgba(255, 251, 236, 0.72);
+}
+.lobby-remove-confirm[hidden] { display: none; }
+.lobby-remove-question {
+  margin: 0;
+  font-weight: 700;
+}
+.lobby-remove-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.lobby-remove-actions .btn {
+  flex: 1 1 7rem;
+  min-height: var(--tap);
+}
+
 .lobby-navy-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
@@ -5442,3 +5466,24 @@ body {
   color: var(--ink-faded);
   font-size: 0.8rem;
 }
+
+/* 4C-fix-1: the requester's banner lists every asked captain live. */
+.return-banner-voters {
+  display: grid;
+  gap: 0.1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 5.6rem;
+  overflow: auto;
+  font-size: calc(0.76rem * var(--ui-scale));
+}
+.return-banner-voters[hidden] { display: none; }
+.return-banner-voters li {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.return-banner-voters li[data-state="agreed"] .return-voter-state { color: #1f5c2e; }
+.return-banner-voters li[data-state="declined"] .return-voter-state { color: var(--seal); }
+.return-voter-state { font-weight: 700; }

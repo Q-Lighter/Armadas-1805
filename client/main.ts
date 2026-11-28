@@ -7744,6 +7744,14 @@ async function start(): Promise<void> {
     if (!message || typeof message !== "object") return;
     const type = (message as { t?: unknown }).t;
 
+    // 4C-fix-1: the room's identity and vote lines go straight to the Debug
+    // log, so a captain who is not matched to a slot can see why.
+    if (type === "debug") {
+      const text = (message as { text?: unknown }).text;
+      if (typeof text === "string" && text.length <= 200) logLobbyStep(text);
+      return;
+    }
+
     // 4B: the lobby, the waiting card and takeover questions are not world state.
     if (lobbyUi?.handleMessage(message)) {
       if (type === "gameStarted") {

@@ -1,9 +1,9 @@
 // The home screen and the online lobby. All account and network work is
 // injected, so the buttons can be tested with fakes and no Supabase calls.
 //
-// The server sends a lobby snapshot containing only display names, navies,
-// flagship names, ready flags and host badges. This module never sees an
-// account id.
+// 4C-fix-1: each row's `id` is the captain's one id (their account id), so the
+// same value names the slot, the live connection and every vote. The server
+// still sends no username, token or email, only display data.
 
 import { type NavyId } from "@naval/shared/navies";
 import { isJoinCode, type LobbySnapshot } from "@naval/shared/lobby";
@@ -68,6 +68,10 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
   const lobbyCopy = byId<HTMLButtonElement>(doc, "lobby-copy");
   const lobbyMessage = byId<HTMLElement>(doc, "lobby-message");
   const lobbyPlayers = byId<HTMLElement>(doc, "lobby-players");
+  const removeSheet = byId<HTMLElement>(doc, "lobby-remove-confirm");
+  const removeQuestion = byId<HTMLElement>(doc, "lobby-remove-question");
+  const removeYes = byId<HTMLButtonElement>(doc, "lobby-remove-yes");
+  const removeNo = byId<HTMLButtonElement>(doc, "lobby-remove-no");
   const lobbyNavies = byId<HTMLElement>(doc, "lobby-navies");
   const lobbyFlagship = byId<HTMLInputElement>(doc, "lobby-flagship");
   const lobbyFlagshipReason = byId<HTMLElement>(doc, "lobby-flagship-reason");
@@ -93,6 +97,30 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
   let view: LobbySnapshot | null = null;
   let pendingRequestId: string | null = null;
   let requestFrame = 0;
+  /** 4C-fix-1: the captain Remove is about to ask about. */
+  let pendingRemove: { id: string; name: string } | null = null;
+
+  /** Remove always asks first: the question, then Confirm or Cancel. */
+  function askRemove(player: { id: string; name: string }): void {
+    pendingRemove = { id: player.id, name: player.name };
+    removeQuestion.textContent = `Remove ${player.name} from the lobby?`;
+    removeSheet.hidden = false;
+    removeYes.focus?.();
+  }
+
+  function cancelRemove(): void {
+    pendingRemove = null;
+    removeSheet.hidden = true;
+  }
+
+  function confirmRemove(): void {
+    const target = pendingRemove;
+    pendingRemove = null;
+    removeSheet.hidden = true;
+    if (!target) return;
+    options.send({ t: "lobbyKick", player: target.id });
+    setMessage(lobbyMessage, `Removing ${target.name}…`);
+  }
 
   function hideScreens(): void {
     home.hidden = true;
@@ -120,6 +148,8 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
   function showHome(message = ""): void {
     view = null;
     pendingRequestId = null;
+    pendingRemove = null;
+    removeSheet.hidden = true;
     prompt.hidden = true;
     hideScreens();
     home.hidden = false;
@@ -129,6 +159,8 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
   function showLobbyConnecting(code: string): void {
     hideScreens();
     lobby.hidden = false;
+    pendingRemove = null;
+    removeSheet.hidden = true;
     lobbyCode.textContent = code;
     setMessage(lobbyMessage, "Connecting to the lobby…");
     lobbyPlayers.replaceChildren();
@@ -215,7 +247,8 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
           row.append(reason);
         }
         remove.addEventListener("click", () => {
-          options.send({ t: "lobbyKick", player: player.id });
+          if (remove.disabled) return;
+          askRemove({ id: player.id, name: player.name });
         });
         row.append(remove);
       }
@@ -320,6 +353,9 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
     lobbyAi.disabled = true;
     lobbyAiReason.textContent = "Arrives with AI opponents";
   }
+
+  removeYes.addEventListener("click", confirmRemove);
+  removeNo.addEventListener("click", cancelRemove);
 
   function showProgress(info: {
     code?: string;
@@ -494,12 +530,17 @@ export function createLobbyUi(doc: Document, options: LobbyUiOptions): {
     if (type === "lobbyKicked" || type === "lobbyLeft") {
       const text = (message as { text?: unknown }).text;
       options.leaveRoom();
-      showHome(typeof text === "string" ? text : "");
+      // Back to the Captain's orders screen, with the host's words on it.
+      showHome(typeof text === "string" && text
+        ? text
+        : type === "lobbyKicked" ? "The host removed you from the lobby" : "");
       return true;
     }
     if (type === "gameStarted") {
       hideScreens();
       prompt.hidden = true;
+      pendingRemove = null;
+      removeSheet.hidden = true;
       view = null;
       return true;
     }

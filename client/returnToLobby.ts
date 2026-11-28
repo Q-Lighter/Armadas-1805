@@ -12,13 +12,19 @@ const RESULT_VISIBLE_MS = 6_000;
 /** The banner sits this far above the bottom edge, clear of Tools and Stance. */
 const BANNER_LIFT_PX = 176;
 /** The tallest the compact banner is allowed to grow, for the layout audit. */
-const BANNER_HEIGHT_PX = 128;
+const BANNER_HEIGHT_PX = 176;
 /** The widest the banner grows, matching `.return-banner` in paper.css. */
 const BANNER_MAX_WIDTH_PX = 420;
 
+/** One captain in the requester's banner, with their live answer. */
+export interface ReturnVoterRow {
+  name: string;
+  state: "agreed" | "waiting" | "declined";
+}
+
 export type ReturnBannerState =
   | { kind: "request"; requesterName: string; expiresAtMs: number; fake: boolean }
-  | { kind: "wait"; text: string; expiresAtMs: number }
+  | { kind: "wait"; text: string; expiresAtMs: number; voters?: ReturnVoterRow[] }
   | { kind: "result"; text: string; untilMs: number };
 
 export interface ReturnToLobbyUiOptions {
@@ -76,6 +82,7 @@ export function createReturnToLobbyUi(
   const banner = byId<HTMLElement>(doc, "return-lobby-banner");
   const bannerText = byId<HTMLElement>(doc, "return-lobby-banner-text");
   const bannerCountdown = byId<HTMLElement>(doc, "return-lobby-countdown");
+  const bannerVoters = byId<HTMLElement>(doc, "return-lobby-voters");
   const bannerActions = byId<HTMLElement>(doc, "return-lobby-banner-actions");
   const agreeButton = byId<HTMLButtonElement>(doc, "return-lobby-agree");
   const declineButton = byId<HTMLButtonElement>(doc, "return-lobby-decline");
@@ -119,11 +126,54 @@ export function createReturnToLobbyUi(
     if (state.kind === "result") {
       bannerCountdown.textContent = "";
       bannerActions.hidden = true;
+      bannerVoters.hidden = true;
     } else {
       const left = Math.max(0, Math.ceil((state.expiresAtMs - Date.now()) / 1_000));
       bannerCountdown.textContent = `${left}s`;
       bannerActions.hidden = state.kind !== "request";
+      renderVoters(state.kind === "wait" ? state.voters ?? [] : []);
     }
+  }
+
+  /** The requester sees every asked captain and their answer, live. */
+  function renderVoters(rows: ReturnVoterRow[]): void {
+    if (rows.length === 0) {
+      bannerVoters.hidden = true;
+      bannerVoters.replaceChildren();
+      return;
+    }
+    bannerVoters.hidden = false;
+    bannerVoters.replaceChildren();
+    for (const row of rows) {
+      const item = doc.createElement("li");
+      item.dataset.state = row.state;
+      const name = doc.createElement("span");
+      name.className = "return-voter-name";
+      name.textContent = row.name;
+      const answer = doc.createElement("span");
+      answer.className = "return-voter-state";
+      answer.textContent = row.state === "agreed"
+        ? "Agreed"
+        : row.state === "declined" ? "Declined" : "Waiting";
+      item.append(name, answer);
+      bannerVoters.append(item);
+    }
+  }
+
+  function voterRows(message: unknown): ReturnVoterRow[] {
+    const raw = (message as { voters?: unknown }).voters;
+    if (!Array.isArray(raw)) return [];
+    const rows: ReturnVoterRow[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const name = (entry as { name?: unknown }).name;
+      const state = (entry as { state?: unknown }).state;
+      rows.push({
+        name: typeof name === "string" && name ? name : "A captain",
+        state: state === "agreed" || state === "declined" ? state : "waiting",
+      });
+    }
+    return rows;
   }
 
   function clearTimer(): void {
@@ -227,6 +277,8 @@ export function createReturnToLobbyUi(
     state = null;
     cooldownUntilMs = 0;
     confirmSheet.hidden = true;
+    bannerVoters.hidden = true;
+    bannerVoters.replaceChildren();
     refresh();
   }
 
@@ -259,14 +311,28 @@ export function createReturnToLobbyUi(
     }
     if (type === "returnSent") {
       const expiresAtMs = (message as { expiresAtMs?: unknown }).expiresAtMs;
+      const voters = voterRows(message);
       state = {
         kind: "wait",
-        text: "Waiting for the other captains…",
+        text: `Waiting for ${voters.length === 1 ? "the other captain" : "the other captains"}…`,
         expiresAtMs: typeof expiresAtMs === "number"
           ? expiresAtMs
           : Date.now() + settings.lobby.returnToLobbyRequestSeconds * 1_000,
+        voters,
       };
       refresh();
+      return true;
+    }
+    if (type === "returnBanner") {
+      const voters = voterRows(message);
+      if (state?.kind === "wait") {
+        state = { ...state, voters };
+        const waiting = voters.filter((row) => row.state === "waiting").map((row) => row.name);
+        options.onDebug(waiting.length > 0
+          ? `Waiting for ${waiting.join(", ")}.`
+          : "Every captain has answered.");
+        refresh();
+      }
       return true;
     }
     if (type === "returnVote") {

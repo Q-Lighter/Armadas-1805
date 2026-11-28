@@ -399,6 +399,17 @@
         </div>
       </div>
       <p class="online-message" id="home-message" role="status"></p>
+      <!-- 4C: saved games, per account. Leave only hides a row here. -->
+      <section class="my-games" id="my-games" aria-labelledby="my-games-title">
+        <div class="my-games-head">
+          <h3 id="my-games-title">My games</h3>
+          <button class="btn" id="my-games-refresh" type="button">Refresh</button>
+        </div>
+        <p class="online-reason" id="my-games-reason" role="status">Log in to see your saved games.</p>
+        <ul class="my-games-list" id="my-games-list"></ul>
+        <p class="my-games-empty" id="my-games-empty" hidden>No saved games yet. A lobby game saves itself every minute.</p>
+        <p class="online-message" id="my-games-message" role="status"></p>
+      </section>
     </section>
 
     <!-- 4B: the lobby. Only display names, navies, flagship names and ready
@@ -418,6 +429,8 @@
         <button class="btn" id="lobby-copy" type="button">Copy</button>
       </div>
       <p class="online-message" id="lobby-message" role="status"></p>
+      <p class="lobby-saved" id="lobby-saved-badge" hidden>Saved game</p>
+      <p class="lobby-saved-detail" id="lobby-saved-detail" hidden></p>
 
       <div class="lobby-columns">
         <section class="lobby-panel">
@@ -604,6 +617,10 @@
         <button class="btn" id="return-lobby-btn" type="button" disabled>Return to lobby</button>
         <p class="menu-return-reason" id="return-lobby-reason" role="status">Return to lobby is only for lobby games</p>
       </div>
+      <div class="menu-save" id="menu-save">
+        <button class="btn" id="save-now-btn" type="button" disabled>Save now</button>
+        <p class="menu-return-reason" id="save-now-reason" role="status">Saving is only for online lobby games.</p>
+      </div>
       <button class="btn" id="developer-btn" type="button" hidden>Developer</button>
       <div class="size-picker" role="group" aria-label="UI size">
         <span class="size-label">Text size</span>
@@ -651,7 +668,7 @@
           <h2 id="return-lobby-confirm-title">Return to the lobby?</h2>
         </div>
       </div>
-      <p class="return-warning">Returning to the lobby ends this game. It will not be saved.</p>
+      <p class="return-warning">The game will be saved. You can resume it later.</p>
       <p class="return-question" id="return-lobby-question">Ask everyone to return to the lobby?</p>
       <div class="return-actions">
         <button class="btn btn-seal" id="return-lobby-confirm-yes" type="button">Confirm</button>
@@ -765,6 +782,9 @@
         <button class="btn" id="perf-toggle" type="button" aria-pressed="false">Performance: off</button>
         <button class="btn" id="effect-gallery" type="button" aria-pressed="false">Effect gallery</button>
         <button class="btn" id="test-fake-return" type="button">Fake a request from another player</button>
+        <button class="btn" id="dev-save-now" type="button">Save now</button>
+        <button class="btn" id="dev-save-info" type="button">Show last save time and size</button>
+        <p class="test-inline" id="dev-save-info-text" role="status">No save yet.</p>
         <button class="btn" id="debug-log-toggle" type="button" aria-expanded="false">Debug log</button>
         <pre class="debug-log" id="debug-log-lines" hidden></pre>
       </div>

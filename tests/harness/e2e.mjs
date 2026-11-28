@@ -864,5 +864,43 @@ assert.equal(alpha.document.getElementById("test-tools").hidden, false,
 alpha.document.getElementById("test-tools-close").click();
 advanceMs(50);
 
+// ---- 4C: Save now, the Developer save tools and the new warning --------
+// A test room is not saved, so the button is visible, disabled and says why.
+alpha.document.getElementById("menu-btn").click();
+advanceMs(50);
+const saveButton = alpha.document.getElementById("save-now-btn");
+assert.ok(saveButton, "Save now is in the Menu");
+assert.equal(saveButton.hidden, false, "Save now is never hidden");
+assert.equal(saveButton.disabled, true, "a test room is never saved");
+assert.equal(
+  alpha.document.getElementById("save-now-reason").textContent,
+  "Saving is only for online lobby games.",
+  "Save now carries its reason",
+);
+assert.equal(
+  alpha.document.querySelector(".return-warning").textContent,
+  "The game will be saved. You can resume it later.",
+  "the return confirmation now promises a save",
+);
+
+alpha.document.getElementById("developer-btn").click();
+advanceMs(50);
+assert.equal(alpha.document.getElementById("test-tools").hidden, false);
+assert.equal(alpha.document.getElementById("dev-save-now").hidden, false,
+  "the Developer sheet has Save now");
+assert.equal(alpha.document.getElementById("dev-save-now").disabled, true,
+  "the Developer Save now follows the same rule");
+const devInfo = alpha.document.getElementById("dev-save-info");
+assert.equal(devInfo.hidden, false, "the Developer sheet shows the last save time and size");
+devInfo.click();
+advanceMs(200);
+assert.notEqual(
+  alpha.document.getElementById("dev-save-info-text").textContent,
+  "Reading the last save…",
+  "the room answered the save info request",
+);
+alpha.document.getElementById("test-tools-close").click();
+advanceMs(50);
+
 console.log("HARNESS OK");
 process.exit(0);

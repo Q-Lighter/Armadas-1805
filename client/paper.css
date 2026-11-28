@@ -5252,12 +5252,127 @@ body {
   .lobby-code { font-size: calc(1.9rem * var(--ui-scale)); }
 }
 
+/* 4C: saved games. The list sits inside the home screen; the lobby badge
+   marks a lobby opened from a save. */
+.my-games {
+  display: grid;
+  gap: calc(0.4rem * var(--ui-scale));
+  margin-top: calc(0.6rem * var(--ui-scale));
+  padding-top: calc(0.6rem * var(--ui-scale));
+  border-top: 1px solid var(--rule);
+  max-width: 100%;
+}
+.my-games-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.my-games-head h3 { margin: 0; }
+.my-games-head .btn { min-height: var(--tap); }
+.my-games-list {
+  display: grid;
+  gap: calc(0.45rem * var(--ui-scale));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.my-games-list:empty { display: none; }
+.my-game {
+  display: grid;
+  gap: calc(0.25rem * var(--ui-scale));
+  padding: calc(0.5rem * var(--ui-scale));
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: rgba(255, 251, 236, 0.6);
+  max-width: 100%;
+  min-width: 0;
+}
+.my-game-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.my-game-code {
+  font-size: calc(1rem * var(--ui-scale));
+  letter-spacing: 0.12em;
+}
+.my-game-navy,
+.my-game-days {
+  color: var(--ink-faded);
+  font-size: calc(0.76rem * var(--ui-scale));
+}
+.my-game-detail {
+  margin: 0;
+  font-size: calc(0.78rem * var(--ui-scale));
+  overflow-wrap: anywhere;
+}
+.my-game-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.my-game-actions .btn { min-height: var(--tap); }
+.my-game-question { font-weight: 600; }
+.my-game-reason {
+  margin: 0;
+  color: var(--seal);
+  font-size: calc(0.76rem * var(--ui-scale));
+}
+.my-game-reason:empty { display: none; }
+.my-games-empty {
+  margin: 0;
+  color: var(--ink-faded);
+  font-size: calc(0.78rem * var(--ui-scale));
+}
+.my-games-empty[hidden] { display: none; }
+
+.lobby-saved {
+  margin: 0;
+  justify-self: start;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--ink);
+  border-radius: 2px;
+  background: rgba(255, 251, 236, 0.8);
+  font-size: calc(0.74rem * var(--ui-scale));
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.lobby-saved[hidden],
+.lobby-saved-detail[hidden] { display: none; }
+.lobby-saved-detail {
+  margin: 0;
+  color: var(--ink-faded);
+  font-size: calc(0.78rem * var(--ui-scale));
+}
+.lobby-player-absent { opacity: 0.65; }
+.lobby-absent-flag {
+  color: var(--seal);
+  font-size: calc(0.74rem * var(--ui-scale));
+  font-weight: 700;
+}
+
 /* 4B-return: the request to go back to the lobby together. The banner is a
    small strip over the screen; it never replaces an open sheet. */
 .menu-return {
   display: grid;
   gap: 0.25rem;
   margin-bottom: 0.4rem;
+}
+
+/* 4C: Save now, directly under Return to lobby in the Menu. */
+.menu-save {
+  display: grid;
+  gap: 0.25rem;
+  margin-bottom: 0.4rem;
+}
+.menu-save .btn {
+  width: 100%;
+  min-height: var(--tap);
 }
 .menu-return .btn {
   width: 100%;

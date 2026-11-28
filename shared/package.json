@@ -122,6 +122,10 @@
       "types": "./dist/returnToLobby.d.ts",
       "default": "./dist/returnToLobby.js"
     },
+    "./save-game": {
+      "types": "./dist/saveGame.d.ts",
+      "default": "./dist/saveGame.js"
+    },
     "./player-identity": {
       "types": "./dist/playerIdentity.d.ts",
       "default": "./dist/playerIdentity.js"

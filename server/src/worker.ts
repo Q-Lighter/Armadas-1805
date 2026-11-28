@@ -175,6 +175,123 @@ async function lobbyLookup(request: Request, env: Env): Promise<Response> {
   }
 }
 
+/** 4C: the signed-in captain's saved games, for the "My games" list. */
+async function gamesList(request: Request, env: Env): Promise<Response> {
+  const token = await readBearerToken(request);
+  if (!token) return unauthorized("No login token was sent.");
+  const auth = await authenticateDetailed(token, env).catch(() => null);
+  if (!auth?.ok) return unauthorized(auth?.reason ?? "The login token could not be checked.");
+  if (!env.LOBBY_DIRECTORY) {
+    return json({ ok: false, error: "Lobbies are not configured." }, 503);
+  }
+  try {
+    const directory = env.LOBBY_DIRECTORY.get(
+      env.LOBBY_DIRECTORY.idFromName("lobby-directory"),
+    );
+    const response = await directory.fetch(new Request("https://directory.internal/saved/list", {
+      method: "POST",
+      body: JSON.stringify({ accountId: auth.account.userId }),
+    }));
+    const data = await response.json() as { ok?: boolean; games?: unknown[]; error?: string };
+    if (!data.ok) return json({ ok: false, error: data.error ?? "Could not read your games." }, 502);
+    return json({ ok: true, games: data.games ?? [], auth: auth.via });
+  } catch {
+    return json({ ok: false, error: "Could not read your games." }, 502);
+  }
+}
+
+/** 4C: open one saved game, which turns its room back into a lobby. */
+async function gameOpen(request: Request, env: Env): Promise<Response> {
+  const token = await readBearerToken(request);
+  if (!token) return unauthorized("No login token was sent.");
+  const auth = await authenticateDetailed(token, env).catch(() => null);
+  if (!auth?.ok) return unauthorized(auth?.reason ?? "The login token could not be checked.");
+  if (!env.SUPABASE_SECRET_KEY) {
+    return json({ ok: false, error: "Saves are not configured." }, 503);
+  }
+  let body: { code?: unknown } = {};
+  try {
+    body = await request.json() as { code?: unknown };
+  } catch {
+    // A missing body has no code below.
+  }
+  const code = (typeof body.code === "string" ? body.code : "").trim().toUpperCase();
+  if (!isJoinCode(code)) {
+    return json({ ok: false, error: "That game could not be opened." }, 400);
+  }
+  try {
+    const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code));
+    const opened = await room.fetch(new Request("https://room.internal/saved/open", {
+      method: "POST",
+      headers: {
+        "x-admin-key": env.SUPABASE_SECRET_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ accountId: auth.account.userId }),
+    }));
+    const data = await opened.json() as {
+      ok?: boolean; error?: string; text?: string; code?: string;
+      missing?: number; savedAtMs?: number;
+    };
+    if (!data.ok) {
+      return json({ ok: false, error: data.error ?? "That game could not be opened." }, 409);
+    }
+    if (!env.LOBBY_DIRECTORY) {
+      return json({ ok: true, code, text: data.text ?? "", auth: auth.via });
+    }
+    // A code that was released can be reserved again by its resumed lobby.
+    const directory = env.LOBBY_DIRECTORY.get(
+      env.LOBBY_DIRECTORY.idFromName("lobby-directory"),
+    );
+    await directory.fetch(new Request("https://directory.internal/status", {
+      method: "POST",
+      body: JSON.stringify({ code, status: "lobby", players: 0 }),
+    })).catch(() => null);
+    return json({
+      ok: true,
+      code,
+      text: data.text ?? "",
+      missing: data.missing ?? 0,
+      auth: auth.via,
+    });
+  } catch {
+    return json({ ok: false, error: "That game could not be opened." }, 502);
+  }
+}
+
+/** 4C: remove a saved game from this captain's list only. */
+async function gameLeave(request: Request, env: Env): Promise<Response> {
+  const token = await readBearerToken(request);
+  if (!token) return unauthorized("No login token was sent.");
+  const auth = await authenticateDetailed(token, env).catch(() => null);
+  if (!auth?.ok) return unauthorized(auth?.reason ?? "The login token could not be checked.");
+  if (!env.LOBBY_DIRECTORY) {
+    return json({ ok: false, error: "Lobbies are not configured." }, 503);
+  }
+  let body: { code?: unknown } = {};
+  try {
+    body = await request.json() as { code?: unknown };
+  } catch {
+    // A missing body has no code below.
+  }
+  const code = (typeof body.code === "string" ? body.code : "").trim().toUpperCase();
+  if (!isJoinCode(code)) {
+    return json({ ok: false, error: "That game could not be left." }, 400);
+  }
+  try {
+    const directory = env.LOBBY_DIRECTORY.get(
+      env.LOBBY_DIRECTORY.idFromName("lobby-directory"),
+    );
+    await directory.fetch(new Request("https://directory.internal/saved/leave", {
+      method: "POST",
+      body: JSON.stringify({ accountId: auth.account.userId, code }),
+    }));
+    return json({ ok: true, code, auth: auth.via });
+  } catch {
+    return json({ ok: false, error: "That game could not be left." }, 502);
+  }
+}
+
 async function keepalive(request: Request, env: Env): Promise<Response> {
   const token = await readBearerToken(request);
   if (!token) {
@@ -207,6 +324,15 @@ export default {
     }
     if (url.pathname === "/api/lobby/code" && request.method === "GET") {
       return lobbyLookup(request, env);
+    }
+    if (url.pathname === "/api/games" && request.method === "GET") {
+      return gamesList(request, env);
+    }
+    if (url.pathname === "/api/games/open" && request.method === "POST") {
+      return gameOpen(request, env);
+    }
+    if (url.pathname === "/api/games/leave" && request.method === "POST") {
+      return gameLeave(request, env);
     }
     if (url.pathname === "/ws") {
       const room = url.searchParams.get("room") ?? "";

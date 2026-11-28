@@ -11,6 +11,10 @@ export interface LobbyCallResult {
   code?: string;
   status?: string;
   error?: string;
+  /** 4C: the rows of the "My games" list. */
+  games?: unknown;
+  /** 4C: a note from opening a save, such as a damaged-save fallback. */
+  text?: string;
   /** "jwks" or "supabase" when the server accepted the token. */
   auth?: string;
 }
@@ -53,6 +57,9 @@ export async function freshAccessTokenFrom(
 export function createLobbyLogin(options: LobbyLoginOptions): {
   createGame: () => Promise<LobbyCallResult>;
   lookupGame: (code: string) => Promise<LobbyCallResult>;
+  myGames: () => Promise<LobbyCallResult>;
+  openGame: (code: string) => Promise<LobbyCallResult>;
+  leaveGame: (code: string) => Promise<LobbyCallResult>;
 } {
   const fetcher = options.fetch ?? fetch;
 
@@ -125,7 +132,7 @@ export function createLobbyLogin(options: LobbyLoginOptions): {
     }
     const data = await response.json().catch(() => null) as {
       ok?: boolean; code?: string; status?: string; found?: boolean;
-      error?: string; auth?: string;
+      error?: string; auth?: string; games?: unknown; text?: string;
     } | null;
 
     if (response.status === 401) {
@@ -147,8 +154,16 @@ export function createLobbyLogin(options: LobbyLoginOptions): {
       code: data?.code,
       status: data?.found === false ? undefined : data?.status,
       auth: data?.auth,
+      games: data?.games,
+      text: data?.text,
     };
   }
+
+  const jsonPost = (body: unknown): RequestInit => ({
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 
   return {
     createGame: () => send("/api/lobby/create", { method: "POST" }, "Log in to create a game."),
@@ -156,6 +171,17 @@ export function createLobbyLogin(options: LobbyLoginOptions): {
       `/api/lobby/code?code=${encodeURIComponent(code)}`,
       { method: "GET" },
       "Log in to join a game.",
+    ),
+    myGames: () => send("/api/games", { method: "GET" }, "Log in to see your saved games."),
+    openGame: (code) => send(
+      "/api/games/open",
+      jsonPost({ code }),
+      "Log in to open a saved game.",
+    ),
+    leaveGame: (code) => send(
+      "/api/games/leave",
+      jsonPost({ code }),
+      "Log in to leave a saved game.",
     ),
   };
 }

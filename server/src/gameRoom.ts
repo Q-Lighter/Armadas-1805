@@ -137,7 +137,9 @@ import {
   lobbySnapshot,
   lobbyStartPlayers,
   lobbyStartReason,
+  missingSavedPlayers,
   newLobby,
+  newSavedLobby,
   removeLobbyPlayer,
   setLobbyFlagshipName,
   setLobbyNavy,
@@ -145,6 +147,15 @@ import {
   type Lobby,
   type LobbyResult,
 } from "@naval/shared/lobby";
+import {
+  decodeWorld,
+  makeGameSave,
+  parseGameSave,
+  savedGameExpired,
+  savedGameRow,
+  type GameSave,
+  type SavePlayer,
+} from "@naval/shared/save-game";
 import {
   finishReturnToLobby,
   newReturnToLobbyState,
@@ -201,6 +212,39 @@ interface TakeoverRequest {
   name: string;
   targetSlot: string;
   atMs: number;
+  /** 4C: a stranger asking for a slot in a saved game's lobby. */
+  lobby?: boolean;
+}
+
+/** 4C: one stored save. Its world is split over numbered chunk keys. */
+interface SaveManifest {
+  gen: number;
+  savedAtMs: number;
+  chunks: number;
+  bytes: number;
+  version: number;
+  code: string;
+}
+
+const SAVE_LATEST_KEY = "save:latest";
+const SAVE_PREVIOUS_KEY = "save:previous";
+/** A value must stay well under the Durable Object limit, so saves chunk. */
+const SAVE_CHUNK_BYTES = 48 * 1024;
+const SAVE_MAX_CHUNKS = 512;
+
+/** "123 KB" for the Debug log and the save result line. */
+function byteText(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** "12:34" in the server's own clock, for the save result line. */
+function clockTimeText(atMs: number): string {
+  const date = new Date(atMs);
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${hours}:${minutes} UTC`;
 }
 
 function randomSlotId(): string {
@@ -237,6 +281,16 @@ export class GameRoom {
   private readonly pendingTakeovers: TakeoverRequest[] = [];
   private readonly connections = new Map<WebSocket, RoomConnection>();
   private emptySinceMs: number | null = null;
+  /** 4C: the save opened by /saved/open, waiting for every captain. */
+  private resumeSave: GameSave | null = null;
+  /** 4C: real time of the last autosave, so a minute is a real minute. */
+  private lastAutosaveMs = 0;
+  /** 4C: a finished game is saved once, not on every tick. */
+  private gameOverSaved = false;
+  /** 4C: what the Debug log and the save buttons report. */
+  private lastSaveInfo: { savedAtMs: number; bytes: number; chunks: number } | null = null;
+  /** 4C: why the newest save could not be used, if it could not. */
+  private saveFallbackNote = "";
 
   constructor(state?: RoomState, env: RoomEnv = {}) {
     this.env = env;
@@ -245,6 +299,24 @@ export class GameRoom {
       state.blockConcurrencyWhile(async () => {
         this.lobby = (await state.storage!.get<Lobby>("lobby")) ?? null;
         this.emptySinceMs = (await state.storage!.get<number>("lobbyEmptySince")) ?? null;
+        const latest = await state.storage!.get<SaveManifest>(SAVE_LATEST_KEY);
+        if (latest) {
+          this.lastSaveInfo = {
+            savedAtMs: latest.savedAtMs,
+            bytes: latest.bytes,
+            chunks: latest.chunks,
+          };
+        }
+        // A lobby waiting on a save must still have it after a restart, so a
+        // room that woke up in the middle of a resume can still start.
+        if (this.lobby?.savedGame) {
+          const stored = await this.readStoredSave(SAVE_LATEST_KEY);
+          if (stored.ok) this.resumeSave = stored.save;
+          else {
+            const previous = await this.readStoredSave(SAVE_PREVIOUS_KEY);
+            if (previous.ok) this.resumeSave = previous.save;
+          }
+        }
       });
     }
   }
@@ -298,6 +370,9 @@ export class GameRoom {
     }
     if (requestUrl.pathname === "/lobby-create" && request.method === "POST") {
       return this.createLobby(request);
+    }
+    if (requestUrl.pathname === "/saved/open" && request.method === "POST") {
+      return this.openSavedGameRequest(request);
     }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("WebSocket expected", { status: 426 });
@@ -717,6 +792,26 @@ export class GameRoom {
 
   // ---- Online lobbies -----------------------------------------------------
 
+  /** The Worker asks this room to open its stored save for one captain. */
+  private async openSavedGameRequest(request: Request): Promise<Response> {
+    const secret = this.env.SUPABASE_SECRET_KEY ?? "";
+    if (!secret || request.headers.get("x-admin-key") !== secret) {
+      return new Response("Not allowed.", { status: 403 });
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      body = await request.json() as Record<string, unknown>;
+    } catch {
+      // A missing body has no account below.
+    }
+    const accountId = typeof body.accountId === "string" ? body.accountId : "";
+    if (!playerIdPattern.test(accountId)) {
+      return new Response("An account is needed.", { status: 400 });
+    }
+    const result = await this.openSavedGame(accountId);
+    return Response.json(result, { status: result.ok ? 200 : 409 });
+  }
+
   /** The Worker reserves a join code, then asks this room to host the lobby. */
   private async createLobby(request: Request): Promise<Response> {
     const secret = this.env.SUPABASE_SECRET_KEY ?? "";
@@ -746,6 +841,7 @@ export class GameRoom {
       accountId: hostId,
       name: hostName,
     }, Date.now());
+    this.resumeSave = null;
     this.gameHostId = hostId;
     this.persistLobby();
     this.reportDirectory("lobby", 1);
@@ -891,6 +987,11 @@ export class GameRoom {
     if (!lobby) return;
     let player = lobbyPlayerForAccount(lobby, account.userId);
     if (!player) {
+      if (lobby.savedGame) {
+        // 4C: a stranger needs the host's approval before taking a slot.
+        this.waitForSavedSlot(server, { userId: account.userId, displayName: account.displayName });
+        return;
+      }
       const result = addLobbyPlayer(lobby, {
         id: randomSlotId(),
         accountId: account.userId,
@@ -908,6 +1009,7 @@ export class GameRoom {
       player = lobbyPlayerForAccount(lobby, account.userId);
     }
     if (!player) return;
+    player.present = true;
     const previous = this.lobbySockets.get(player.id);
     this.lobbySockets.set(player.id, server);
     if (previous && previous !== server) {
@@ -970,6 +1072,16 @@ export class GameRoom {
       return;
     }
 
+    if (order.t === "takeoverAnswer") {
+      // 4C: the host answers a stranger's request from the lobby, not a game.
+      this.answerTakeover(
+        server,
+        connection,
+        typeof order.request === "string" ? order.request : "",
+        order.accept === true,
+      );
+      return;
+    }
     if (order.t === "lobbyNavy") {
       this.finishLobbyAction(server, connection, id,
         setLobbyNavy(lobby, connection.slotId, typeof order.navy === "string" ? order.navy : ""));
@@ -996,6 +1108,12 @@ export class GameRoom {
       if (!isLobbyHost(lobby, connection.slotId)) {
         this.finishLobbyAction(server, connection, id, {
           ok: false, error: "Only the host can remove players.",
+        });
+        return;
+      }
+      if (lobby.savedGame) {
+        this.finishLobbyAction(server, connection, id, {
+          ok: false, error: "A saved game keeps its original captains.",
         });
         return;
       }
@@ -1057,6 +1175,18 @@ export class GameRoom {
   private leaveLobbyPlayer(slotId: string): void {
     const lobby = this.lobby;
     if (!lobby || lobby.startedAtMs !== null) return;
+    if (lobby.savedGame) {
+      // 4C: an original captain keeps their slot while away; they are simply
+      // shown as missing, which is what holds the start button.
+      const player = findLobbyPlayer(lobby, slotId);
+      if (!player) return;
+      player.present = false;
+      player.ready = false;
+      this.persistLobby();
+      this.reportDirectory("lobby", lobby.players.filter((row) => row.present !== false).length);
+      this.broadcastLobby();
+      return;
+    }
     if (!removeLobbyPlayer(lobby, slotId)) return;
     this.persistLobby();
     if (lobby.players.length === 0) {
@@ -1075,9 +1205,21 @@ export class GameRoom {
     if (!players) {
       return { ok: false, error: lobbyStartReason(lobby) || "The game cannot start yet." };
     }
-    this.world = startLobbyGame(lobby.code, players, { npcs: true });
+    // 4C: a saved game continues its stored world; a fresh lobby starts one.
+    let resumed: World | null = null;
+    if (lobby.savedGame) {
+      if (!this.resumeSave) return { ok: false, error: "This save is damaged" };
+      resumed = decodeWorld(this.resumeSave) as unknown as World | null;
+      if (!resumed) return { ok: false, error: "This save is damaged" };
+      resumed.roomCode = lobby.code;
+    }
+    this.world = resumed ?? startLobbyGame(lobby.code, players, { npcs: true });
     this.ghosts.clear();
     lobby.startedAtMs = Date.now();
+    lobby.savedGame = null;
+    this.resumeSave = null;
+    this.gameOverSaved = false;
+    this.lastAutosaveMs = Date.now();
     this.persistLobby();
     this.gameHostId = lobby.players.find((player) => player.id === lobby.hostId)?.accountId ?? null;
     this.slotAccounts.clear();
@@ -1243,6 +1385,10 @@ export class GameRoom {
   private returnEveryoneToLobby(): void {
     const lobby = this.lobby;
     if (!lobby) return;
+    // 4C: the game is saved before its world is thrown away, so every captain
+    // can open it again from My games.
+    const built = this.saveSnapshot();
+    if (!("error" in built)) void this.writeSave(built.save, built.json);
     // Same code, same captains, same navies, same flagship names. Ready flags
     // reset, so the host presses Ready again and names unlock once more.
     for (const player of lobby.players) player.ready = false;
@@ -1272,6 +1418,290 @@ export class GameRoom {
     this.loop.stop();
     this.reportDirectory("lobby", lobby.players.length);
     this.broadcastLobby();
+  }
+
+  // ---- 4C: saving and resuming a lobby game -----------------------------
+
+  /** The captains a save records: account ids stay on the server. */
+  private savePlayers(): SavePlayer[] {
+    const lobby = this.lobby;
+    if (!lobby) return [];
+    return lobby.players
+      .filter((player) => player.navy)
+      .map((player) => ({
+        accountId: player.accountId,
+        name: player.name,
+        navy: player.navy!,
+        flagshipName: player.flagshipName,
+        ready: player.ready,
+      }));
+  }
+
+  /**
+   * Take the snapshot synchronously, so a save made right before the world is
+   * thrown away still holds the world that was played.
+   */
+  private saveSnapshot(): { save: GameSave; json: string } | { error: string } {
+    const lobby = this.lobby;
+    if (!lobby || lobby.startedAtMs === null) {
+      return { error: "Saving is only for a started lobby game." };
+    }
+    if (this.world.kind !== "normal") {
+      return { error: "Test and dev rooms are not saved." };
+    }
+    const players = this.savePlayers();
+    if (players.length === 0) return { error: "There are no captains to save." };
+    try {
+      return makeGameSave({
+        code: lobby.code,
+        hostAccountId: this.gameHostId ?? players[0]!.accountId,
+        players,
+        world: this.world,
+        nowMs: Date.now(),
+      });
+    } catch (error) {
+      return {
+        error: error instanceof Error ? error.message : "The game could not be saved.",
+      };
+    }
+  }
+
+  /**
+   * Write one save, keeping the one before it. The newest save becomes
+   * "latest" and the old latest becomes "previous", so a bad save can never
+   * be the only copy.
+   */
+  private async writeSave(
+    save: GameSave,
+    json: string,
+  ): Promise<{ ok: boolean; text: string; savedAtMs: number; bytes: number }> {
+    const storage = this.storage;
+    if (!storage) return { ok: false, text: "This room has no storage.", savedAtMs: 0, bytes: 0 };
+    const latest = await storage.get<SaveManifest>(SAVE_LATEST_KEY);
+    const gen = (latest?.gen ?? 0) + 1;
+    const chunks: string[] = [];
+    for (let at = 0; at < json.length; at += SAVE_CHUNK_BYTES) {
+      chunks.push(json.slice(at, at + SAVE_CHUNK_BYTES));
+    }
+    for (let index = 0; index < chunks.length; index += 1) {
+      await storage.put(`save:g${gen}:${index}`, chunks[index]!);
+    }
+    const manifest: SaveManifest = {
+      gen,
+      savedAtMs: save.savedAtMs,
+      chunks: chunks.length,
+      bytes: json.length,
+      version: save.version,
+      code: save.code,
+    };
+    await storage.put(SAVE_LATEST_KEY, manifest);
+    if (latest) await storage.put(SAVE_PREVIOUS_KEY, latest);
+    // Drop every generation older than the previous one it replaced.
+    const keep = new Set([manifest.gen, latest?.gen ?? -1]);
+    for (let old = 1; old < gen; old += 1) {
+      if (keep.has(old)) continue;
+      for (let index = 0; index < Math.min(SAVE_MAX_CHUNKS, 64); index += 1) {
+        const removed = await storage.delete(`save:g${old}:${index}`);
+        if (!removed && index > 0) break;
+      }
+    }
+    this.lastSaveInfo = { savedAtMs: save.savedAtMs, bytes: json.length, chunks: chunks.length };
+    this.lastAutosaveMs = Date.now();
+    void this.reportSavedGame(save);
+    return {
+      ok: true,
+      text: `Saved at ${clockTimeText(save.savedAtMs)} (${byteText(json.length)})`,
+      savedAtMs: save.savedAtMs,
+      bytes: json.length,
+    };
+  }
+
+  /** Read one stored save and rebuild it, or say why it cannot be used. */
+  private async readStoredSave(
+    key: string,
+  ): Promise<{ ok: true; save: GameSave } | { ok: false; reason: string }> {
+    const storage = this.storage;
+    if (!storage) return { ok: false, reason: "This room has no storage." };
+    const manifest = await storage.get<SaveManifest>(key);
+    if (!manifest) return { ok: false, reason: "No save is stored." };
+    if (!Number.isFinite(manifest.chunks) || manifest.chunks <= 0 ||
+        manifest.chunks > SAVE_MAX_CHUNKS) {
+      return { ok: false, reason: "This save is damaged: its index is wrong." };
+    }
+    const parts: string[] = [];
+    for (let index = 0; index < manifest.chunks; index += 1) {
+      const part = await storage.get<string>(`save:g${manifest.gen}:${index}`);
+      if (typeof part !== "string") {
+        return { ok: false, reason: "This save is damaged: a piece is missing." };
+      }
+      parts.push(part);
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(parts.join(""));
+    } catch {
+      return { ok: false, reason: "This save is damaged: it cannot be read." };
+    }
+    const parsed = parseGameSave(raw);
+    if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    if (!decodeWorld(parsed.save)) {
+      return { ok: false, reason: "This save is damaged: its world cannot be read." };
+    }
+    return { ok: true, save: parsed.save };
+  }
+
+  /** Save now, for the host's button, the autosave, and an ending game. */
+  private async saveNow(): Promise<{
+    ok: boolean; text: string; savedAtMs: number; bytes: number;
+  }> {
+    const built = this.saveSnapshot();
+    if ("error" in built) return { ok: false, text: built.error, savedAtMs: 0, bytes: 0 };
+    return this.writeSave(built.save, built.json);
+  }
+
+  /** Put this save on every captain's "My games" list. */
+  private async reportSavedGame(save: GameSave): Promise<void> {
+    const namespace = this.env.LOBBY_DIRECTORY;
+    if (!namespace) return;
+    const now = Date.now();
+    const rows = save.players
+      .map((player) => ({ accountId: player.accountId, row: savedGameRow(save, player.accountId, now) }))
+      .filter((entry) => entry.row !== null);
+    if (rows.length === 0) return;
+    try {
+      const stub = namespace.get(namespace.idFromName("lobby-directory"));
+      await stub.fetch(new Request("https://directory.internal/saved", {
+        method: "POST",
+        body: JSON.stringify({ rows }),
+      }));
+    } catch {
+      // A directory miss only hides the row until the next save.
+    }
+  }
+
+  /**
+   * Open a save into this room's lobby. The newest save is used; when it is
+   * damaged the one before it is opened and the reason is kept for the log.
+   */
+  async openSavedGame(
+    accountId: string,
+  ): Promise<{
+    ok: boolean; error?: string; text?: string; code?: string;
+    missing?: number; savedAtMs?: number;
+  }> {
+    const lobby = this.lobby;
+    // A game with someone connected is being played; a stored lobby whose
+    // players are gone is exactly what opening a save replaces.
+    if (lobby && lobby.startedAtMs !== null && this.sockets.size + this.lobbySockets.size > 0) {
+      return { ok: false, error: "That game is already running. Join it with its code." };
+    }
+    const latest = await this.readStoredSave(SAVE_LATEST_KEY);
+    const latestReason = latest.ok ? "" : latest.reason;
+    let save: GameSave | null = latest.ok ? latest.save : null;
+    let note = "";
+    if (!save) {
+      const previous = await this.readStoredSave(SAVE_PREVIOUS_KEY);
+      if (!previous.ok) {
+        this.saveFallbackNote = latestReason || previous.reason;
+        return { ok: false, error: "This save is damaged", text: this.saveFallbackNote };
+      }
+      note = `${latestReason} The save before it was opened instead.`;
+      save = previous.save;
+    }
+    this.saveFallbackNote = note;
+    if (savedGameExpired(save.savedAtMs, Date.now())) {
+      return {
+        ok: false,
+        error: "This saved game was removed after 30 days without activity.",
+      };
+    }
+    if (!save.players.some((player) => player.accountId === accountId)) {
+      return { ok: false, error: "Only the original captains can open this game." };
+    }
+    this.resumeSave = save;
+    this.lobby = newSavedLobby(save, Date.now());
+    this.gameHostId = save.hostAccountId;
+    this.slotAccounts.clear();
+    this.returnState = newReturnToLobbyState();
+    this.gameOverSaved = false;
+    this.lastAutosaveMs = 0;
+    this.streams.clear();
+    this.loop.stop();
+    this.persistLobby();
+    this.scheduleLobbyDiscard();
+    this.reportDirectory("lobby", 0);
+    return {
+      ok: true,
+      code: save.code,
+      text: note || `Saved ${clockTimeText(save.savedAtMs)}`,
+      missing: save.players.length,
+      savedAtMs: save.savedAtMs,
+    };
+  }
+
+  private isGameHost(playerId: string): boolean {
+    return this.gameHostId === playerId;
+  }
+
+  /** The host's Save now button and the Developer sheet's save readout. */
+  private onSaveOrder(
+    playerId: string,
+    type: "gameSaveNow" | "gameSaveInfo",
+    ack: (ok: boolean, text?: string) => void,
+    socket: WebSocket | undefined,
+  ): void {
+    const lobby = this.lobby;
+    const refuse = (text: string): void => {
+      ack(false, text);
+      if (socket) this.send(socket, { t: "saveStatus", ok: false, text, savedAtMs: 0, bytes: 0 });
+    };
+    if (type === "gameSaveInfo") {
+      const info = this.lastSaveInfo;
+      const text = info
+        ? `Last save ${clockTimeText(info.savedAtMs)}, ${byteText(info.bytes)} in ${info.chunks} piece${info.chunks === 1 ? "" : "s"}`
+        : "No save yet.";
+      ack(true);
+      if (socket) {
+        this.send(socket, {
+          t: "saveInfo",
+          text,
+          savedAtMs: info?.savedAtMs ?? 0,
+          bytes: info?.bytes ?? 0,
+          chunks: info?.chunks ?? 0,
+          fallback: this.saveFallbackNote,
+        });
+      }
+      return;
+    }
+    if (!lobby || lobby.startedAtMs === null) {
+      refuse("Saving is only for a started lobby game.");
+      return;
+    }
+    if (this.world.kind !== "normal") {
+      refuse("Test and dev rooms are not saved.");
+      return;
+    }
+    if (!this.isGameHost(playerId)) {
+      refuse("Only the host can save the game.");
+      return;
+    }
+    const built = this.saveSnapshot();
+    if ("error" in built) {
+      refuse(built.error);
+      return;
+    }
+    ack(true);
+    void this.writeSave(built.save, built.json).then((written) => {
+      if (socket) {
+        this.send(socket, {
+          t: "saveStatus",
+          ok: written.ok,
+          text: written.text,
+          savedAtMs: written.savedAtMs,
+          bytes: written.bytes,
+        });
+      }
+    });
   }
 
   /** Restore the started world after a Durable Object restart. */
@@ -1309,6 +1739,12 @@ export class GameRoom {
   }
 
   private freeTakeoverSlot(): string | null {
+    const lobby = this.lobby;
+    // 4C: a saved game's absent captain is a slot the host may hand out.
+    if (lobby?.savedGame && lobby.startedAtMs === null) {
+      const missing = missingSavedPlayers(lobby)[0];
+      return missing ? missing.id : null;
+    }
     if (!this.lobby?.startedAtMs) return null;
     const reserved = new Set(this.pendingTakeovers.map((request) => request.targetSlot));
     for (const record of this.world.playerRecords.values()) {
@@ -1357,6 +1793,10 @@ export class GameRoom {
 
   private requestTakeover(server: WebSocket, connection: RoomConnection): void {
     if (!this.lobby?.startedAtMs) {
+      if (this.lobby?.savedGame) {
+        this.send(server, { t: "takeoverStatus", ok: true, text: "Waiting for the host." });
+        return;
+      }
       this.send(server, { t: "takeoverStatus", ok: false, text: "There is no game in progress." });
       return;
     }
@@ -1398,16 +1838,116 @@ export class GameRoom {
 
   private sendTakeoverPrompt(socket: WebSocket, request: TakeoverRequest): void {
     const record = this.world.playerRecords.get(request.targetSlot);
+    // 4C: a lobby that has not resumed yet has lobby rows, not world records.
+    const saved = this.lobby ? findLobbyPlayer(this.lobby, request.targetSlot) : null;
     this.send(socket, {
       t: "takeoverRequest",
       request: {
         id: request.id,
         name: request.name,
-        targetName: record?.name ?? "",
-        navy: record?.navy ?? "",
-        flagshipName: record?.flagshipName ?? "",
+        targetName: record?.name ?? saved?.name ?? "",
+        navy: record?.navy ?? saved?.navy ?? "",
+        flagshipName: record?.flagshipName ?? saved?.flagshipName ?? "",
       },
     });
+  }
+
+  /** 4C: a stranger asks for an absent captain's slot in a saved game. */
+  private waitForSavedSlot(
+    server: WebSocket,
+    account: { userId: string; displayName: string },
+  ): void {
+    const lobby = this.lobby;
+    if (!lobby) return;
+    this.spectators.set(account.userId, { socket: server, name: account.displayName });
+    this.bindConnection(server, {
+      accountId: account.userId,
+      name: account.displayName,
+      mode: "spectator",
+      playerId: "",
+      slotId: "",
+    });
+    const missing = missingSavedPlayers(lobby)[0];
+    this.send(server, {
+      t: "gameInProgress",
+      code: lobby.code,
+      freeSlots: missing ? 1 : 0,
+      reason: missing ? "" : "No free slot",
+    });
+    if (!missing) {
+      this.send(server, {
+        t: "takeoverStatus",
+        ok: false,
+        text: "Every captain's slot is filled.",
+      });
+      return;
+    }
+    const request: TakeoverRequest = {
+      id: randomSlotId(),
+      accountId: account.userId,
+      name: account.displayName,
+      targetSlot: missing.id,
+      atMs: Date.now(),
+      lobby: true,
+    };
+    this.pendingTakeovers.push(request);
+    const hostSocket = this.lobbySockets.get(lobby.hostId);
+    if (hostSocket) {
+      this.sendTakeoverPrompt(hostSocket, request);
+      this.send(server, { t: "takeoverStatus", ok: true, text: "Waiting for the host." });
+    } else {
+      this.send(server, {
+        t: "takeoverStatus",
+        ok: true,
+        text: "A saved game: the host must let you in.",
+      });
+    }
+  }
+
+  /** The host let a stranger take an absent captain's slot in a saved game. */
+  private answerSavedSlot(
+    request: TakeoverRequest,
+    accept: boolean,
+  ): void {
+    const lobby = this.lobby;
+    const watcher = this.spectators.get(request.accountId);
+    if (!lobby || !lobby.savedGame) {
+      if (watcher) {
+        this.send(watcher.socket, {
+          t: "takeoverStatus",
+          ok: false,
+          text: "There is no saved game in this lobby.",
+        });
+      }
+      return;
+    }
+    if (!accept) {
+      if (watcher) {
+        this.send(watcher.socket, {
+          t: "takeoverStatus",
+          ok: false,
+          text: "The host declined your request.",
+        });
+      }
+      return;
+    }
+    const slot = findLobbyPlayer(lobby, request.targetSlot);
+    if (!slot || !watcher) return;
+    this.spectators.delete(request.accountId);
+    slot.accountId = request.accountId;
+    slot.name = request.name;
+    slot.present = true;
+    slot.ready = false;
+    this.lobbySockets.set(slot.id, watcher.socket);
+    const connection = this.connections.get(watcher.socket);
+    if (connection) {
+      connection.mode = "lobby";
+      connection.playerId = "";
+      connection.slotId = slot.id;
+    }
+    this.persistLobby();
+    this.broadcastLobby();
+    this.sendLobby(watcher.socket, slot.id, "The host let you in.");
   }
 
   private answerTakeover(server: WebSocket, connection: RoomConnection, id: string, accept: boolean): void {
@@ -1422,6 +1962,10 @@ export class GameRoom {
     }
     const request = this.pendingTakeovers[at]!;
     this.pendingTakeovers.splice(at, 1);
+    if (request.lobby) {
+      this.answerSavedSlot(request, accept);
+      return;
+    }
     const watcher = this.spectators.get(request.accountId);
     if (!accept) {
       if (watcher) {
@@ -1507,6 +2051,15 @@ export class GameRoom {
     this.metrics.noteWorldStep(this.lastStepMs, now);
     this.samplePerformance(now);
     this.sendScenarioStatus(now);
+    // 4C: one save a real minute, and one last save when a game is decided.
+    if (this.lobby?.startedAtMs && this.world.kind === "normal") {
+      if (this.world.gameOver && !this.gameOverSaved) {
+        this.gameOverSaved = true;
+        void this.saveNow();
+      } else if (now - this.lastAutosaveMs >= settings.lobby.autosaveSeconds * 1_000) {
+        void this.saveNow();
+      }
+    }
     // A return-to-lobby vote can pass because a voter left, or run out of time.
     const returnOutcome = settleReturnToLobby(
       this.returnState,
@@ -1912,6 +2465,11 @@ export class GameRoom {
       // Eliminated and finished players may still answer, so these come before
       // the ordinary order gates below.
       this.onReturnToLobbyOrder(playerId, order.t, order.agree === true, ack);
+      return;
+    }
+    if (order.t === "gameSaveNow" || order.t === "gameSaveInfo") {
+      // 4C: the host can save a decided game too, so this is above the gates.
+      this.onSaveOrder(playerId, order.t, ack, socket);
       return;
     }
     if (order.t === "scenario") {

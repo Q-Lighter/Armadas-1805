@@ -162,7 +162,7 @@ test("Confirm asks everyone and Cancel sends nothing", () => withUi((harness) =>
   );
   assert.match(
     confirmSheet.textContent ?? "",
-    /Returning to the lobby ends this game\. It will not be saved\./,
+    /The game will be saved\. You can resume it later\./,
   );
 
   button(document, "return-lobby-confirm-no").click();

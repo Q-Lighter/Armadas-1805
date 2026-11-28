@@ -52,6 +52,8 @@ import {
 import { createLobbyUi, type LobbyUiOptions } from "./lobby.js";
 import { createLobbyLogin } from "./lobbyLogin.js";
 import { createReturnToLobbyUi } from "./returnToLobby.js";
+import { createMyGamesUi } from "./myGames.js";
+import { createGameSaveUi } from "./gameSave.js";
 import { createSupabaseAccountApi, loadAccountConfig } from "./supabaseAccount.js";
 import type {
   EscortSnapshot,
@@ -1432,6 +1434,7 @@ async function start(): Promise<void> {
   let connectedAccountId: string | null = null;
   let connectionAttempt = false;
   let lobbyUi: ReturnType<typeof createLobbyUi> | null = null;
+  let myGamesUi: ReturnType<typeof createMyGamesUi> | null = null;
   const accountUi = createAccountUi(document, accountApi, {
     room,
     unavailableMessage: accountUnavailable,
@@ -1440,6 +1443,7 @@ async function start(): Promise<void> {
       refreshKeepaliveButton();
       refreshLoginState();
       lobbyUi?.refreshHome();
+      myGamesUi?.refresh();
       if (!room || roomKindForCode(room) !== "normal") return;
       if (!next) {
         connectedAccountId = null;
@@ -1551,6 +1555,17 @@ async function start(): Promise<void> {
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
     },
   } satisfies LobbyUiOptions);
+
+  // 4C: the saved games on the home screen. Leave only hides a row here.
+  myGamesUi = createMyGamesUi(document, {
+    signedIn: () => accountSession !== null,
+    list: () => lobbyLogin.myGames(),
+    open: (code) => lobbyLogin.openGame(code),
+    leave: (code) => lobbyLogin.leaveGame(code),
+    enterRoom,
+    onDebug: (text) => logLobbyStep(text),
+    onMessage: (text) => lobbyUi?.refreshHome(text),
+  });
 
   accountMenuButton.disabled = false;
   accountMenuButton.title = "";
@@ -1966,6 +1981,22 @@ async function start(): Promise<void> {
   let takenOver = false;
   /** 4B-return: true while this page is in a started game with a lobby. */
   let lobbyGameStarted = false;
+  // 4C: the Menu's Save now button and the Developer save tools. The module
+  // owns the reason beside the button, so it is never a dead control.
+  const saveUi = createGameSaveUi(document, {
+    send: sendCommand,
+    onDebug: (text) => logLobbyStep(text),
+    roomKind: () => {
+      if (latestRoomKind === "test" || latestRoomKind === "dev") return latestRoomKind;
+      return roomKind;
+    },
+    inLobbyGame: () => lobbyGameStarted,
+    connected: () => socket?.readyState === WebSocket.OPEN,
+    isHost: () => {
+      const view = lobbyUi?.currentLobby();
+      return Boolean(view && view.you && view.you === view.hostId);
+    },
+  });
   // The Menu's return request, its confirmation and the banner. The module
   // owns the reason beside the button, so it is never a dead control.
   const returnUi = createReturnToLobbyUi(document, {
@@ -7718,8 +7749,11 @@ async function start(): Promise<void> {
       if (type === "gameStarted") {
         lobbyGameStarted = true;
         returnUi.refresh();
+        saveUi.refresh();
       }
       if (type === "gameStarted") setStatus("Connected");
+      // A lobby snapshot decides whether this captain is the host.
+      saveUi.refresh();
       return;
     }
 
@@ -7737,9 +7771,11 @@ async function start(): Promise<void> {
       setStatus("In the lobby");
       returnUi.handleMessage(message);
       returnUi.refresh();
+      saveUi.refresh();
       return;
     }
     if (returnUi.handleMessage(message)) return;
+    if (saveUi.handleMessage(message)) return;
 
     if (type === "n") {
       const text = (message as { text?: unknown }).text;
@@ -8130,8 +8166,10 @@ async function start(): Promise<void> {
       : null;
     windFrom = Number.isFinite(state.w) ? state.w : settings.weather.windFromDeg;
     serverWorldMs = typeof state.sv === "number" && Number.isFinite(state.sv) ? state.sv : serverWorldMs;
+    const previousRoomKind = roomKind;
     roomKind = validRoomKind(state.k) ? state.k : "normal";
     latestRoomKind = roomKind;
+    if (previousRoomKind !== roomKind) saveUi.refresh();
     if (perfVisible && roomKind !== "normal" && !perfAutoOpened) {
       perfAutoOpened = true;
       testTools.hidden = false;
@@ -10630,6 +10668,7 @@ async function start(): Promise<void> {
     menuButton.setAttribute("aria-expanded", String(!menuPanel.hidden));
     if (!menuPanel.hidden) closeTestTools();
     returnUi.refresh();
+    saveUi.refresh();
     scheduleScreenLayout();
   });
   menuClose.addEventListener("click", () => {
@@ -10652,6 +10691,7 @@ async function start(): Promise<void> {
     menuButton.setAttribute("aria-expanded", "true");
     testTools.hidden = true;
     returnUi.refresh();
+    saveUi.refresh();
     scheduleScreenLayout();
   }
   dockMenuButton.addEventListener("click", showMenuPanel);

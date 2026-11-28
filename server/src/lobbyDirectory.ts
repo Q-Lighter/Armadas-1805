@@ -7,6 +7,11 @@
 
 import { settings } from "@naval/shared/settings";
 import { isJoinCode, makeJoinCode } from "@naval/shared/lobby";
+import {
+  savedGameDaysLeft,
+  savedGameExpired,
+  type SavedGameRow,
+} from "@naval/shared/save-game";
 
 export type DirectoryStatus = "lobby" | "playing";
 
@@ -17,6 +22,9 @@ export interface DirectoryRow {
   updatedAtMs: number;
   expiresAtMs: number;
 }
+
+/** 4C: one saved game as one account's "My games" row. */
+export interface SavedRow extends SavedGameRow {}
 
 interface DirectoryStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -45,6 +53,8 @@ function activeUntil(nowMs: number): number {
 
 export class LobbyDirectory {
   private rows = new Map<string, DirectoryRow>();
+  /** Account id to that account's saved games, newest first. */
+  private saved = new Map<string, SavedRow[]>();
   private readonly storage?: DirectoryStorage;
 
   constructor(state?: DirectoryState, _env: unknown = {}) {
@@ -53,6 +63,8 @@ export class LobbyDirectory {
       state.blockConcurrencyWhile(async () => {
         const stored = await state.storage!.get<Record<string, DirectoryRow>>("codes");
         this.rows = new Map(Object.entries(stored ?? {}));
+        const games = await state.storage!.get<Record<string, SavedRow[]>>("savedGames");
+        this.saved = new Map(Object.entries(games ?? {}));
       });
     }
   }
@@ -62,6 +74,26 @@ export class LobbyDirectory {
     const plain: Record<string, DirectoryRow> = {};
     for (const [code, row] of this.rows) plain[code] = row;
     void this.storage.put("codes", plain);
+  }
+
+  private persistSaved(): void {
+    if (!this.storage) return;
+    const plain: Record<string, SavedRow[]> = {};
+    for (const [accountId, rows] of this.saved) plain[accountId] = rows;
+    void this.storage.put("savedGames", plain);
+  }
+
+  /** Drop saves nobody has touched for the whole window. */
+  private pruneSaved(nowMs: number): void {
+    let changed = false;
+    for (const [accountId, rows] of [...this.saved]) {
+      const kept = rows.filter((row) => !savedGameExpired(row.savedAtMs, nowMs));
+      if (kept.length === rows.length) continue;
+      changed = true;
+      if (kept.length === 0) this.saved.delete(accountId);
+      else this.saved.set(accountId, kept);
+    }
+    if (changed) this.persistSaved();
   }
 
   /** Forget codes that were last touched more than a day ago. */
@@ -137,6 +169,70 @@ export class LobbyDirectory {
     if (url.pathname === "/release" && code) {
       this.rows.delete(code);
       this.persist();
+      return json({ ok: true });
+    }
+
+    // ---- 4C: saved games, one row per account ----
+    this.pruneSaved(nowMs);
+
+    if (url.pathname === "/saved" && request.method === "POST") {
+      const rows = Array.isArray(body.rows) ? body.rows : [];
+      let written = 0;
+      for (const entry of rows) {
+        if (!entry || typeof entry !== "object") continue;
+        const row = entry as { accountId?: unknown; row?: unknown };
+        if (typeof row.accountId !== "string" || !row.row || typeof row.row !== "object") continue;
+        const saved = row.row as SavedRow;
+        if (typeof saved.code !== "string" || typeof saved.savedAtMs !== "number") continue;
+        const list = (this.saved.get(row.accountId) ?? [])
+          .filter((item) => item.code !== saved.code);
+        list.unshift({
+          code: saved.code,
+          navy: saved.navy ?? null,
+          gameMs: saved.gameMs,
+          savedAtMs: saved.savedAtMs,
+          daysLeft: savedGameDaysLeft(saved.savedAtMs, nowMs),
+          players: Array.isArray(saved.players) ? saved.players : [],
+          hostName: saved.hostName ?? "",
+        });
+        this.saved.set(row.accountId, list.slice(0, 20));
+        written += 1;
+      }
+      if (written > 0) this.persistSaved();
+      return json({ ok: true, written });
+    }
+
+    if (url.pathname === "/saved/list" && request.method === "POST") {
+      const accountId = typeof body.accountId === "string" ? body.accountId : "";
+      if (!accountId) return json({ ok: false, error: "An account is needed." }, 400);
+      const rows = (this.saved.get(accountId) ?? []).map((row) => ({
+        ...row,
+        daysLeft: savedGameDaysLeft(row.savedAtMs, nowMs),
+      }));
+      return json({ ok: true, games: rows });
+    }
+
+    if (url.pathname === "/saved/leave" && request.method === "POST") {
+      const accountId = typeof body.accountId === "string" ? body.accountId : "";
+      if (!accountId) return json({ ok: false, error: "An account is needed." }, 400);
+      const rows = (this.saved.get(accountId) ?? []).filter((row) => row.code !== code);
+      if (rows.length === 0) this.saved.delete(accountId);
+      else this.saved.set(accountId, rows);
+      this.persistSaved();
+      return json({ ok: true });
+    }
+
+    // The save itself expired, so every list forgets it.
+    if (url.pathname === "/saved/forget" && request.method === "POST") {
+      let changed = false;
+      for (const [accountId, rows] of [...this.saved]) {
+        const kept = rows.filter((row) => row.code !== code);
+        if (kept.length === rows.length) continue;
+        changed = true;
+        if (kept.length === 0) this.saved.delete(accountId);
+        else this.saved.set(accountId, kept);
+      }
+      if (changed) this.persistSaved();
       return json({ ok: true });
     }
 

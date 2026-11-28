@@ -25,6 +25,16 @@ export interface LobbyPlayer {
   navy: NavyId | null;
   flagshipName: string;
   ready: boolean;
+  /** 4C: false while a saved game's original captain has not arrived. */
+  present?: boolean;
+}
+
+/** 4C: the save a resumed lobby carries until its game starts again. */
+export interface LobbySavedGame {
+  savedAtMs: number;
+  gameMs: number;
+  /** Every original captain's account id, in the save's order. */
+  originalIds: string[];
 }
 
 export interface Lobby {
@@ -38,6 +48,8 @@ export interface Lobby {
   ai: boolean;
   createdAtMs: number;
   startedAtMs: number | null;
+  /** 4C: set on a lobby opened from a save, null for a fresh lobby. */
+  savedGame?: LobbySavedGame | null;
 }
 
 export interface LobbySnapshotPlayer {
@@ -47,6 +59,16 @@ export interface LobbySnapshotPlayer {
   flagshipName: string;
   ready: boolean;
   host: boolean;
+  /** 4C: false for an original captain of a saved game who is not here. */
+  present?: boolean;
+}
+
+export interface LobbySavedSnapshot {
+  savedAtMs: number;
+  gameMs: number;
+  /** How many original captains have not arrived yet. */
+  missing: number;
+  missingNames: string[];
 }
 
 export interface LobbySnapshot {
@@ -60,6 +82,8 @@ export interface LobbySnapshot {
   minNavies: number;
   /** Empty when the host may start, otherwise the disabled reason. */
   startReason: string;
+  /** 4C: present on a lobby opened from a save. */
+  saved?: LobbySavedSnapshot;
 }
 
 export type LobbyResult = { ok: true } | { ok: false; error: string };
@@ -99,7 +123,66 @@ export function newLobby(
     ai: false,
     createdAtMs: nowMs,
     startedAtMs: null,
+    savedGame: null,
   };
+}
+
+/**
+ * 4C: the lobby a save opens. Every original captain keeps their slot, navy
+ * and flagship name; nobody has arrived yet, so every row starts absent and
+ * the host is the captain who hosted the saved game.
+ */
+export function newSavedLobby(
+  save: {
+    code: string;
+    savedAtMs: number;
+    gameMs: number;
+    hostAccountId: string;
+    players: ReadonlyArray<{
+      accountId: string;
+      name: string;
+      navy: NavyId | null;
+      flagshipName: string;
+      ready: boolean;
+    }>;
+  },
+  nowMs: number,
+): Lobby {
+  const players: LobbyPlayer[] = save.players.map((player, index) => ({
+    id: `saved-${index + 1}`,
+    accountId: player.accountId,
+    name: player.name,
+    navy: player.navy,
+    flagshipName: player.flagshipName,
+    ready: false,
+    present: false,
+  }));
+  const host = players.find((player) => player.accountId === save.hostAccountId);
+  return {
+    code: save.code.toUpperCase(),
+    hostId: host?.id ?? players[0]?.id ?? "",
+    players,
+    items: false,
+    ai: false,
+    createdAtMs: nowMs,
+    startedAtMs: null,
+    savedGame: {
+      savedAtMs: save.savedAtMs,
+      gameMs: save.gameMs,
+      originalIds: save.players.map((player) => player.accountId),
+    },
+  };
+}
+
+/** 4C: the original captains of a saved game who have not arrived yet. */
+export function missingSavedPlayers(lobby: Lobby): LobbyPlayer[] {
+  if (!lobby.savedGame) return [];
+  return lobby.players.filter((player) => player.present === false);
+}
+
+/** A saved game keeps every captain's navy and flagship name locked. */
+export function savedGameLockedReason(lobby: Lobby): string {
+  return lobby.savedGame ? "A saved game keeps your navy and flagship name." : "";
 }
 
 export function findLobbyPlayer(lobby: Lobby, slotId: string): LobbyPlayer | null {
@@ -121,6 +204,9 @@ export function addLobbyPlayer(
   player: { id: string; accountId: string; name: string },
 ): LobbyResult {
   if (lobby.startedAtMs !== null) return { ok: false, error: "This game has already started." };
+  if (lobby.savedGame) {
+    return { ok: false, error: "This saved game is for its original captains." };
+  }
   if (lobby.players.length >= settings.lobby.maxPlayers) {
     return { ok: false, error: "This lobby is full." };
   }
@@ -140,6 +226,7 @@ export function setLobbyNavy(lobby: Lobby, slotId: string, navy: string): LobbyR
   const player = findLobbyPlayer(lobby, slotId);
   if (!player) return { ok: false, error: "You are not in this lobby." };
   if (lobby.startedAtMs !== null) return { ok: false, error: "The game has already started." };
+  if (lobby.savedGame) return { ok: false, error: savedGameLockedReason(lobby) };
   const chosen = NAVY_IDS.find((candidate) => candidate.toLowerCase() === navy.toLowerCase());
   if (!chosen) return { ok: false, error: "Choose British, French, Spanish or Dutch." };
   if (player.ready) {
@@ -194,6 +281,7 @@ export function setLobbyFlagshipName(lobby: Lobby, slotId: string, rawName: stri
   if (!player) return { ok: false, error: "You are not in this lobby." };
   if (lobby.startedAtMs !== null) return { ok: false, error: "The game has already started." };
   if (player.ready) return { ok: false, error: "Press Not ready to rename your flagship." };
+  if (lobby.savedGame) return { ok: false, error: savedGameLockedReason(lobby) };
   const error = flagshipNameError(lobby, slotId, rawName);
   if (error) return { ok: false, error };
   player.flagshipName = rawName.trim();
@@ -218,6 +306,13 @@ export function setLobbyReady(lobby: Lobby, slotId: string, ready: boolean): Lob
 /** The reason the host cannot start yet, or an empty string when they can. */
 export function lobbyStartReason(lobby: Lobby): string {
   if (lobby.players.length === 0) return "No players in the lobby.";
+  // 4C: a saved game waits for every original captain, not just the ones here.
+  if (lobby.savedGame) {
+    const missing = missingSavedPlayers(lobby).length;
+    if (missing > 0) {
+      return `${missing} player${missing === 1 ? " is" : "s are"} missing`;
+    }
+  }
   if (lobby.players.some((player) => !player.navy)) return "Every player needs a navy.";
   if (lobby.players.some((player) => !player.ready)) return "Every player must be ready.";
   const used = new Set(lobby.players.map((player) => player.navy));
@@ -253,6 +348,7 @@ export function isLobbyHost(lobby: Lobby, slotId: string): boolean {
 
 /** Everything the browser may know. Account ids and tokens never appear. */
 export function lobbySnapshot(lobby: Lobby, viewerSlotId: string | null): LobbySnapshot {
+  const missing = missingSavedPlayers(lobby);
   return {
     code: lobby.code,
     you: viewerSlotId && lobby.players.some((player) => player.id === viewerSlotId)
@@ -266,11 +362,20 @@ export function lobbySnapshot(lobby: Lobby, viewerSlotId: string | null): LobbyS
       flagshipName: player.flagshipName,
       ready: player.ready,
       host: player.id === lobby.hostId,
+      present: lobby.savedGame ? player.present !== false : true,
     })),
     items: lobby.items,
     ai: lobby.ai,
     minNavies: settings.lobby.minNavies,
     startReason: lobbyStartReason(lobby),
+    saved: lobby.savedGame
+      ? {
+        savedAtMs: lobby.savedGame.savedAtMs,
+        gameMs: lobby.savedGame.gameMs,
+        missing: missing.length,
+        missingNames: missing.map((player) => player.name),
+      }
+      : undefined,
   };
 }
 

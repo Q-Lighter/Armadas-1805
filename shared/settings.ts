@@ -1205,6 +1205,10 @@ export const settings = {
     /** Draft: after a failed request, its author waits this long to ask
      *  again. */
     returnToLobbyCooldownSeconds: 120,
+    /** Draft: a running lobby game is saved this often, in real seconds. */
+    autosaveSeconds: 60,
+    /** Draft: a saved game with no activity for this many days is removed. */
+    savedGameDays: 30,
   },
 
   /** Username/password accounts. Supabase Auth receives a made-up email. */

@@ -91,6 +91,7 @@ import {
   remainingRouteCurve,
   routeSegmentClear,
   routeLookAheadPoint,
+  routeSteeringPoint,
   routeSegmentHasClearance,
   routeWithinCorridor,
   sampleRouteCurve,
@@ -755,6 +756,10 @@ export interface OwnShipSnapshot {
   starving: boolean;
   /** The selected ship's planned route, own ships only. */
   route?: Array<[number, number]> | null;
+  /** The current order or route destination, own ships only. */
+  destination?: [number, number] | null;
+  /** 4C-fix-2: metres sideways from the route line, own ships only. */
+  crossTrackM?: number | null;
   /** Real-steering prediction for the planned route, own ships only. */
   predictedPath?: Array<[number, number]> | null;
   /** This ship's journey trail, own ships only, on a full fleet update. */
@@ -5165,7 +5170,7 @@ function takeReplanBudget(world: World, playerId: string): boolean {
 }
 
 /** Aim the helm at a pure-pursuit point on the predicted route curve. */
-function startRouteLeg(ship: Ship): "sailing" | "arrived" | "blocked" {
+function startRouteLeg(ship: Ship, windFromDeg: number): "sailing" | "arrived" | "blocked" {
   const route = ship.route;
   if (!route) return "blocked";
   const arrivalKm = route.arrivalKm ?? settings.sailing.arrivalRadiusKm;
@@ -5180,7 +5185,19 @@ function startRouteLeg(ship: Ship): "sailing" | "arrived" | "blocked" {
     return "arrived";
   }
   const path = route.curve && route.curve.length > 1 ? route.curve : route.waypoints;
-  const aim = routeLookAheadPoint(path, ship, settings.route.steerLookAheadKm);
+  // 4C-fix-2: every tick the helm re-measures the sideways distance from the
+  // line and aims at a point on that same line, a short way ahead. A ship
+  // pushed off the line therefore steers back onto it instead of carrying the
+  // error to the next leg. The drawn route is this same polyline.
+  const steering = routeSteeringPoint(
+    path,
+    ship,
+    settings.route.steerLookAheadKm,
+    settings.route.routeLineToleranceMetres / 1_000,
+    settings.route.steerOffTrackLookAheadKm,
+  );
+  const aim = steering?.aim ?? null;
+  ship.crossTrackM = steering ? steering.crossTrackM : 0;
   if (!aim) {
     const partial = route.partial;
     ship.route = null;
@@ -5208,7 +5225,22 @@ function startRouteLeg(ship: Ship): "sailing" | "arrived" | "blocked" {
     targetX: route.goal.x,
     targetY: route.goal.y,
   };
-  ship.helmTarget = { type: "sailTo", x: aim.x, y: aim.y };
+  // Pure pursuit only makes sense when the aim can be sailed to directly.
+  // Close-hauled and upwind the aim can lie inside the no-sail angle, which
+  // left the helm hunting between tacks; there the corridor tacking steers to
+  // the route goal instead (the same line the route is drawn along).
+  const spec = shipSpecFor(ship);
+  const aimBearingRad = Math.atan2(aim.x - ship.x, -(aim.y - ship.y));
+  const goalBearingRad = Math.atan2(route.goal.x - ship.x, -(route.goal.y - ship.y));
+  // An upwind route is sailed by the corridor tacking, which must see the
+  // final goal: a pure-pursuit aim across the wind would tack the ship through
+  // the no-sail angle and leave it in irons.
+  const goalReachable = speedForHeading(spec, goalBearingRad, windFromDeg) > 0.05;
+  const aimReachable = goalReachable &&
+    speedForHeading(spec, aimBearingRad, windFromDeg) > 0.05;
+  ship.helmTarget = aimReachable
+    ? { type: "sailTo", x: aim.x, y: aim.y }
+    : { type: "sailTo", x: route.goal.x, y: route.goal.y };
   // Keep the literal goal in the order so arrival, queued orders and fleet
   // checks see the real destination; pure pursuit lives in helmTarget.
   ship.order = { type: "sailTo", x: route.goal.x, y: route.goal.y };
@@ -5332,7 +5364,7 @@ function installRoute(
     targetX: goal.x,
     targetY: goal.y,
   };
-  return startRouteLeg(ship) !== "blocked";
+  return startRouteLeg(ship, world.windFromDeg) !== "blocked";
 }
 
 /** Re-plan from the ship's current position, keeping the same final goal. */
@@ -8390,8 +8422,9 @@ function stepOwnerShip(
 
   if (ship.route && !ship.isNpc) {
     // The helm follows a pure-pursuit point, not the next waypoint vertex.
-    // If the order vanished, either finish or take the next point.
-    if (!ship.order) startRouteLeg(ship);
+    // 4C-fix-2: re-aim every tick so a sideways push is corrected by the next
+    // helm order, rather than waiting for the current leg to finish.
+    startRouteLeg(ship, windFromDeg);
 
     const activeRoute = ship.route;
     if (activeRoute) {
@@ -8500,7 +8533,12 @@ function stepOwnerShip(
           : ship.formationStation
             ? settings.fleets.stationArrivalRadiusKm
             : ship.route
-              ? ship.route.arrivalKm ?? settings.sailing.arrivalRadiusKm
+              // A look-ahead point is re-aimed every tick; it must not be
+              // treated as the 4 km destination radius, or a shortened
+              // off-track aim would freeze the hull.
+              ? ship.helmTarget
+                ? settings.sailing.helmTargetRadiusKm
+                : ship.route.arrivalKm ?? settings.sailing.arrivalRadiusKm
               : undefined,
     ship.formationStation || ship.runState || ship.boardingShipId || world.engagements.has(ship.id)
       ? 0
@@ -8549,7 +8587,7 @@ function stepOwnerShip(
 
   // stepShip clears the order on reaching a look-ahead point. Continue the
   // route in the same tick so the ship never pauses between curves.
-  if (ship.route && !ship.order) startRouteLeg(ship);
+  if (ship.route && !ship.order) startRouteLeg(ship, windFromDeg);
 
   finishPortOrder(world, ownerId, ship);
 }
@@ -11049,6 +11087,12 @@ export function visibleStateFor(
             Number(point.x.toFixed(2)),
             Number(point.y.toFixed(2)),
           ])
+        : null,
+      destination: ship.order
+        ? [Number(ship.order.x.toFixed(2)), Number(ship.order.y.toFixed(2))]
+        : null,
+      crossTrackM: ship.route && Number.isFinite(ship.crossTrackM)
+        ? Math.round(ship.crossTrackM! * 10) / 10
         : null,
       predictedPath: owner?.routeLineEnabled && owner.selectedShipId === ship.id
         ? world.routePredictions.get(ship.id)?.points.map((point) => [

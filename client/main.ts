@@ -6,7 +6,8 @@
 
 import { Application, Container, Graphics, RenderTexture, Sprite, Text, Texture } from "pixi.js";
 import { settings } from "@naval/shared/settings";
-import { MotionTrack } from "@naval/shared/render-motion";
+import { MotionTrack, clampFrameStep } from "@naval/shared/render-motion";
+import { TabLifecycle } from "@naval/shared/tab-lifecycle";
 import {
   DataSaverGovernor,
   parseNetworkPreference,
@@ -641,6 +642,16 @@ function parseOwnShip(raw: unknown): OwnShipSnapshot | null {
         ? points
         : null;
     })(),
+    destination: (() => {
+      if (!Array.isArray(source.destination) || source.destination.length !== 2) return null;
+      const px = finiteNumber(source.destination[0]);
+      const py = finiteNumber(source.destination[1]);
+      return px === null || py === null ? null : [px, py] as [number, number];
+    })(),
+    crossTrackM: (() => {
+      const value = finiteNumber(source.crossTrackM);
+      return value === null ? null : Math.max(0, value);
+    })(),
     predictedPath: (() => {
       if (!Array.isArray(source.predictedPath)) return null;
       const points: Array<[number, number]> = [];
@@ -924,6 +935,8 @@ async function start(): Promise<void> {
   const effectGalleryButton = element<HTMLButtonElement>("effect-gallery");
   const debugLogToggle = element<HTMLButtonElement>("debug-log-toggle");
   const debugLogLines = element<HTMLElement>("debug-log-lines");
+  const routeLineNote = element<HTMLElement>("route-line-note");
+  const devRouteLine = element<HTMLElement>("dev-route-line");
   const fireTargetBox = element<HTMLElement>("fire-ship-target");
   const fireTargetText = element<HTMLElement>("fire-target-text");
   const fireTargetConfirm = element<HTMLButtonElement>("fire-target-confirm");
@@ -2026,6 +2039,7 @@ async function start(): Promise<void> {
   let graphicsResets = 0;
   let frameCount = 0;
   let fpsWindowAt = performance.now();
+
   let fps = 0;
   let lastDebugLineAt = 0;
   let lastShipsDrawnText = "";
@@ -2051,6 +2065,9 @@ async function start(): Promise<void> {
   }
   const orderDebugLog: OrderDebugEntry[] = [];
   let debugLogOpen = false;
+  const helmDebugLog: Array<{ at: number; text: string }> = [];
+  let tabLifecycle: TabLifecycle | null = null;
+  let graphicsContextLost = false;
   let pingAt = 0;
   let pingMs = 0;
   let lastPingSentAt = 0;
@@ -3068,6 +3085,30 @@ async function start(): Promise<void> {
     return dots.length;
   }
 
+  /**
+   * The one path drawn as the dotted route line. The server's real-steering
+   * prediction is the path the helm is following; a planned route is the
+   * fallback while a prediction is being rebuilt; a direct order with no
+   * planned route is a straight line to its destination. The helm and the dots
+   * therefore share one path instead of two different ones.
+   */
+  function routeLinePoints(own: OwnShipSnapshot): Array<[number, number]> {
+    if (!showRouteLine) return [];
+    if (own.predictedPath && own.predictedPath.length > 1) return own.predictedPath;
+    if (own.route && own.route.length > 1) return own.route;
+    if (own.destination) return [[own.x, own.y], own.destination];
+    return [];
+  }
+
+  /** Why the route line is not on screen, or null when it is. */
+  function routeLineReason(own: OwnShipSnapshot | null): string | null {
+    if (!showRouteLine || !own) return null;
+    if (own.predictedPath && own.predictedPath.length > 1) return null;
+    if (own.route && own.route.length > 1) return null;
+    if (own.destination) return null;
+    return "Route line: no destination or route to draw.";
+  }
+
   /** Only the primary ship draws a route line. A fleet uses its leader. */
   function drawSelectedRoute(): void {
     const primary = selectedFleetShip() ??
@@ -3076,7 +3117,10 @@ async function start(): Promise<void> {
     const selected = showRouteLine && primary ? [primary] : [];
     const key = JSON.stringify([
       showRouteLine,
-      selected.map((ship) => [ship.id, ship.predictedPath, ship.route, ship.orderLines]),
+      selected.map((ship) => [
+        ship.id, ship.predictedPath, ship.route, ship.orderLines,
+        ship.destination, ship.x, ship.y,
+      ]),
       view.x, view.y, view.kmAcross, quality.routeDetail,
       headingPreviewOn && !headingSheet.hidden,
       fireActionMode, fireTargetId,
@@ -3091,11 +3135,8 @@ async function start(): Promise<void> {
     for (const label of routeLabels.removeChildren()) label.destroy();
     let drew = false;
     for (const own of selected) {
-      if (own.predictedPath && own.predictedPath.length > 1) {
-        drew = drawDotted(own.predictedPath, 0x8a6a45, true) > 0 || drew;
-      } else if (own.route && own.route.length > 1) {
-        drew = drawDotted(own.route, 0x8a6a45, true) > 0 || drew;
-      }
+      const line = routeLinePoints(own);
+      if (line.length > 1) drew = drawDotted(line, 0x8a6a45, true) > 0 || drew;
       for (const line of own.orderLines ?? []) {
         drew = drawDotted(line.points) > 0 || drew;
         if (quality.routeDetail && line.queueNumber && line.points.length > 0) {
@@ -3742,6 +3783,14 @@ async function start(): Promise<void> {
     renderDebugLog();
   }
 
+  /** Record the helmsman's cross-track error in the Debug log. */
+  function logHelmStep(text: string): void {
+    if (helmDebugLog[helmDebugLog.length - 1]?.text === text) return;
+    helmDebugLog.push({ at: Date.now(), text });
+    if (helmDebugLog.length > 20) helmDebugLog.shift();
+    renderDebugLog();
+  }
+
   function renderDebugLog(): void {
     if (!debugLogOpen) return;
     const lines = orderDebugLog.map((entry) => {
@@ -3750,6 +3799,9 @@ async function start(): Promise<void> {
       return `${time}  ${entry.command}${where ? ` [${where}]` : ""}  ${entry.result}${entry.reason ? `: ${entry.reason}` : ""}`;
     });
     const lobbyLines = lobbyDebugLog.map((entry) =>
+      `${new Date(entry.at).toLocaleTimeString()}  ${entry.text}`,
+    );
+    const helmLines = helmDebugLog.map((entry) =>
       `${new Date(entry.at).toLocaleTimeString()}  ${entry.text}`,
     );
     const errors = clientErrorLog.map((entry) =>
@@ -3761,6 +3813,9 @@ async function start(): Promise<void> {
       "",
       `Login / lobby (last ${lobbyLines.length}, 20 max)`,
       ...(lobbyLines.length > 0 ? lobbyLines : ["none"]),
+      "",
+      `Helm / route line (last ${helmLines.length}, 20 max)`,
+      ...(helmLines.length > 0 ? helmLines : ["none"]),
       "",
       `Client errors (last ${errors.length}, 10 max)`,
       ...(errors.length > 0 ? errors : ["none"]),
@@ -6513,6 +6568,7 @@ async function start(): Promise<void> {
     shipWeighAnchor.textContent = row?.weighingAnchor ? "Weighing anchor…" : "Weigh anchor";
     renderFireShipActions();
     updateJourneyUi(row);
+    updateRouteLineNote(row);
     renderShipUpgrades();
     updateFleetUpgradeAll();
     if (!researchPanel.hidden) renderResearchPanel();
@@ -6526,6 +6582,20 @@ async function start(): Promise<void> {
     }
     researchUnitsSeen = researchUnits;
     refreshAttackNearest();
+  }
+
+  /** The ship card's route-line reason and the Developer helm readout. */
+  function updateRouteLineNote(row: OwnShipSnapshot | null): void {
+    const reason = routeLineReason(row);
+    routeLineNote.textContent = reason ?? "";
+    routeLineNote.hidden = reason === null;
+    const metres = row?.crossTrackM;
+    devRouteLine.textContent = metres === null || metres === undefined
+      ? "Cross-track error: –"
+      : `Cross-track error: ${Math.round(metres)} m`;
+    if (row && metres !== null && metres !== undefined) {
+      logHelmStep(`${row.name}: cross-track ${Math.round(metres)} m`);
+    }
   }
 
   function updateJourneyUi(row: ReturnType<typeof selectedFleetShip>): void {
@@ -7916,6 +7986,8 @@ async function start(): Promise<void> {
       }
     }
 
+    if (fullSnapshot) tabLifecycle?.markFullSnapshot();
+
     if (state.k === "dev" && Array.isArray(state.d) && state.d.length >= 7) {
       const [ships, bots, worldHz, gapAvgMs, gapMaxMs, bytesAvg, bytesMax] = state.d;
       if (
@@ -8599,7 +8671,10 @@ async function start(): Promise<void> {
 
       if (takenOver) return;
       setStatus("Connection lost. Retrying…", true);
-      if (retry === null && !document.hidden) {
+      // 4C-fix-2: retry even while hidden. The old `!document.hidden` guard
+      // meant a socket closed in a background tab never reconnected, which is
+      // the frozen screen seen on return.
+      if (retry === null) {
         retry = window.setTimeout(() => {
           retry = null;
           void connect();
@@ -11374,10 +11449,12 @@ async function start(): Promise<void> {
   // keep the canvas alive and rebuilds our textures and graphics from state.
   app.canvas.addEventListener("webglcontextlost", (event) => {
     event.preventDefault();
+    graphicsContextLost = true;
     const result = graphicsRecovery.lost(performance.now());
     showNotice(result.message, { persistent: result.reload, reload: result.reload });
   });
   app.canvas.addEventListener("webglcontextrestored", () => {
+    graphicsContextLost = false;
     graphicsRecovery.restored();
     graphicsResets = graphicsRecovery.resetCount;
     rebuildAfterGraphicsReset();
@@ -11403,7 +11480,11 @@ async function start(): Promise<void> {
       refreshMap(now, true);
     }
 
-    const frameGap = lastFrameAt === 0 ? 0 : now - lastFrameAt;
+    // 4C-fix-2: a resumed hidden tab produces one enormous frame gap. Clamp
+    // it so no single frame can move the drawn world across the map.
+    const frameGap = lastFrameAt === 0
+      ? 0
+      : clampFrameStep(lastFrameAt, now, settings.client.maxFrameStepMs);
     lastFrameAt = now;
     if (frameGap > 0) {
       frameDurations.push({ at: now, ms: frameGap });
@@ -11841,8 +11922,80 @@ async function start(): Promise<void> {
     () => void checkForNewVersion(),
     settings.client.versionCheckMs,
   );
+  // 4C-fix-2: the tab lifecycle owns the hidden heartbeat, the resume plan
+  // and the timer that clears "Catching up…". Open sheets and the selected
+  // ship are never touched here.
+  tabLifecycle = new TabLifecycle({
+    now: () => performance.now(),
+    socketState: () => !socket
+      ? "closed"
+      : socket.readyState === WebSocket.OPEN
+        ? "open"
+        : "connecting",
+    takenOver: () => takenOver,
+    contextLost: () => graphicsContextLost,
+    sendHeartbeat: () => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "ping" }));
+    },
+    requestSnapshot: () => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "resync" }));
+    },
+    reconnect: () => {
+      if (retry !== null) {
+        window.clearTimeout(retry);
+        retry = null;
+      }
+      if (!takenOver) void connect();
+      return identity.id;
+    },
+    showCatchUp: (text) => showNotice(text),
+    clearMotion: () => {
+      const at = performance.now() / 1_000;
+      for (const ship of ships.values()) {
+        ship.motion.reset(at, ship.x, ship.y, ship.heading);
+      }
+      drawnSteps.length = 0;
+      lastDrawnPositions.clear();
+      lastRouteKey = "";
+    },
+    resizeCanvas: () => {
+      // The tab may have been resized (or its canvas zeroed) while hidden, so
+      // take the size from the window rather than the stale screen rectangle.
+      app.renderer.resize(
+        Math.max(1, window.innerWidth),
+        Math.max(1, window.innerHeight),
+        appliedResolution,
+      );
+      drawGrain();
+      refreshMap(performance.now(), true);
+    },
+    redraw: () => {
+      chartCacheInitialized = false;
+      lastChartBuild = 0;
+      lastRouteKey = "";
+      drawGrain();
+      refreshMap(performance.now(), true);
+      refreshFogPaper();
+      refreshPorts();
+      updateLiveCircles();
+      updateLayerOffset();
+      drawLastSeen();
+      drawBorders();
+    },
+    restartLoop: () => {
+      if (!app.ticker.started) app.ticker.start();
+    },
+    rebuildGraphics: () => rebuildAfterGraphicsReset(),
+  });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void checkForNewVersion();
+    // 4C-fix-2: the room only applies the silence grace to a tab that said it
+    // went away, so a visible but idle player is never dropped. A hidden tab
+    // then proves it is alive with the TabLifecycle heartbeat.
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ t: "visibility", hidden: document.hidden }));
+    }
+    tabLifecycle?.setHidden(document.hidden);
   });
 }
 

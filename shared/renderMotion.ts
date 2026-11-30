@@ -39,6 +39,21 @@ interface Correction {
 
 const TWO_PI = Math.PI * 2;
 
+/**
+ * A frame step that can never jump the drawn world. A hidden tab resumes with
+ * one huge gap between frames; that gap is capped here, and positions are
+ * always sampled from server snapshots with a bounded extrapolation.
+ */
+export function clampFrameStep(
+  previousMs: number,
+  nowMs: number,
+  maxStepMs: number,
+): number {
+  if (!Number.isFinite(previousMs) || !Number.isFinite(nowMs)) return 0;
+  if (!(maxStepMs > 0)) return 0;
+  return Math.max(0, Math.min(maxStepMs, nowMs - previousMs));
+}
+
 function wrapAngle(angle: number): number {
   return ((angle % TWO_PI) + TWO_PI) % TWO_PI;
 }

@@ -305,23 +305,34 @@ export function smoothRoute(
  * the nearest place on the path. Points behind the ship are skipped, so the
  * helm follows the curve rather than aiming at a corner vertex.
  */
-export function routeLookAheadPoint(
-  points: readonly MapPoint[],
-  position: MapPoint,
-  lookAheadKm: number,
-): MapPoint | null {
-  if (points.length === 0) return null;
-  if (points.length === 1) return { ...points[0]! };
+interface RouteProjection {
+  distanceKm: number;
+  atKm: number;
+  totalKm: number;
+  lengths: number[];
+}
 
+/**
+ * One pass over the polyline: the nearest point (including segment interiors)
+ * and the cumulative lengths. The helm calls this every tick for every routed
+ * ship and for every step of a predicted path, so it is done once.
+ */
+function routeProjection(points: readonly MapPoint[], position: MapPoint): RouteProjection | null {
+  if (points.length === 0) return null;
+  if (points.length === 1) {
+    return {
+      distanceKm: distance(position, points[0]!),
+      atKm: 0,
+      totalKm: 0,
+      lengths: [0],
+    };
+  }
   let total = 0;
   const lengths: number[] = [0];
   for (let index = 1; index < points.length; index += 1) {
     total += distance(points[index - 1]!, points[index]!);
     lengths.push(total);
   }
-  if (total < 1e-9) return { ...points[points.length - 1]! };
-
-  // Find the nearest point on the polyline, including segment interiors.
   let bestDistance = Number.POSITIVE_INFINITY;
   let bestAt = 0;
   for (let index = 0; index + 1 < points.length; index += 1) {
@@ -341,8 +352,20 @@ export function routeLookAheadPoint(
       bestAt = lengths[index]! + Math.sqrt(segment) * t;
     }
   }
+  return { distanceKm: bestDistance, atKm: bestAt, totalKm: total, lengths };
+}
 
-  const want = Math.min(total, bestAt + Math.max(0, lookAheadKm));
+/** The point a given distance along the polyline. */
+function pointAtPathDistance(
+  points: readonly MapPoint[],
+  projection: RouteProjection,
+  wantKm: number,
+): MapPoint | null {
+  if (points.length === 0) return null;
+  if (points.length === 1) return { ...points[0]! };
+  const { lengths, totalKm } = projection;
+  if (totalKm < 1e-9) return { ...points[points.length - 1]! };
+  const want = Math.min(totalKm, Math.max(0, wantKm));
   let index = 0;
   while (index + 1 < points.length && lengths[index + 1]! < want) index += 1;
   const from = points[index]!;
@@ -350,6 +373,96 @@ export function routeLookAheadPoint(
   const segment = lengths[index + 1]! - lengths[index]!;
   const t = segment > 1e-9 ? Math.max(0, Math.min(1, (want - lengths[index]!) / segment)) : 0;
   return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+}
+
+export function routeLookAheadPoint(
+  points: readonly MapPoint[],
+  position: MapPoint,
+  lookAheadKm: number,
+): MapPoint | null {
+  const projection = routeProjection(points, position);
+  if (!projection) return null;
+  return pointAtPathDistance(points, projection, projection.atKm + Math.max(0, lookAheadKm));
+}
+
+/**
+ * The ship's sideways distance from a route polyline: cross-track error.
+ *
+ * The sign is relative to the direction of travel: positive means the ship is
+ * to starboard (the right-hand side) of the line. This is the number the helm
+ * corrects and the number the Developer sheet shows, in metres.
+ */
+export interface RouteCrossTrack {
+  /** Absolute distance from the line, in kilometres. */
+  distanceKm: number;
+  /** Signed distance, positive to starboard of the line, in kilometres. */
+  signedKm: number;
+  /** Heading of the nearest segment, radians, 0 = north, clockwise. */
+  bearingRad: number;
+}
+
+export function routeCrossTrack(
+  position: MapPoint,
+  points: readonly MapPoint[],
+): RouteCrossTrack | null {
+  if (points.length === 0) return null;
+  if (points.length === 1) {
+    return {
+      distanceKm: distance(position, points[0]!),
+      signedKm: distance(position, points[0]!),
+      bearingRad: 0,
+    };
+  }
+  let best: RouteCrossTrack | null = null;
+  for (let index = 0; index + 1 < points.length; index += 1) {
+    const a = points[index]!;
+    const b = points[index + 1]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1e-9) continue;
+    const t = Math.max(0, Math.min(1,
+      ((position.x - a.x) * dx + (position.y - a.y) * dy) / (length * length)));
+    const x = a.x + dx * t;
+    const y = a.y + dy * t;
+    const absolute = Math.hypot(position.x - x, position.y - y);
+    if (best && absolute >= best.distanceKm) continue;
+    // Starboard normal in this y-south world is the travel vector turned right.
+    const signed = ((position.x - a.x) * -dy + (position.y - a.y) * dx) / length;
+    best = {
+      distanceKm: absolute,
+      signedKm: signed,
+      bearingRad: Math.atan2(dx, -dy),
+    };
+  }
+  return best;
+}
+
+/**
+ * Pure-pursuit aim with cross-track correction. A ship on the line looks the
+ * full distance ahead; a ship pushed off the line shortens its look-ahead so
+ * the same bearing error brings it back, then it follows the line again.
+ * The aim point is always ON the line: the drawn route and the helm path are
+ * the same polyline.
+ */
+export function routeSteeringPoint(
+  points: readonly MapPoint[],
+  position: MapPoint,
+  lookAheadKm: number,
+  toleranceKm: number,
+  offTrackLookAheadKm: number,
+): { aim: MapPoint; crossTrackM: number; lookAheadKm: number } | null {
+  const projection = routeProjection(points, position);
+  if (!projection) return null;
+  const crossTrackM = projection.distanceKm * 1_000;
+  const shortened = toleranceKm <= 0 || crossTrackM <= toleranceKm * 1_000
+    ? lookAheadKm
+    : Math.max(
+      offTrackLookAheadKm,
+      lookAheadKm - Math.min(lookAheadKm - offTrackLookAheadKm, projection.distanceKm * 2),
+    );
+  const aim = pointAtPathDistance(points, projection, projection.atKm + Math.max(0, shortened));
+  return aim ? { aim, crossTrackM, lookAheadKm: shortened } : null;
 }
 
 /** Resample a smooth route at a fixed spacing, with a hard point ceiling. */

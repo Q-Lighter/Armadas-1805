@@ -3436,6 +3436,12 @@ body.game {
   font-size: 0.85rem;
   color: #4a3220;
 }
+/* 4C-fix-2: why the route line cannot be drawn, in the ship card. */
+.route-line-note {
+  margin: 4px 0 4px;
+  font-size: 0.85rem;
+  color: #6b4a22;
+}
 .ship-journey-end,
 .damage-journey-end {
   min-height: 44px;

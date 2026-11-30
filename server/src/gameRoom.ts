@@ -345,6 +345,10 @@ export class GameRoom {
     networkMode: NetworkPreference;
   }>();
   private readonly focus = new Map<string, { x: number; y: number }>();
+  /** 4C-fix-2: last inbound message per game socket, for the hidden-tab grace. */
+  private readonly lastHeard = new Map<WebSocket, number>();
+  /** 4C-fix-2: sockets whose tab reported itself hidden. */
+  private readonly hiddenTabs = new Map<WebSocket, boolean>();
   private readonly blockBudget = new BlockSendBudget(
     settings.fog.blockBatchPerSecond,
     settings.fog.maxBlocksPerMessage,
@@ -629,13 +633,20 @@ export class GameRoom {
       }
 
       if (addMessageListener) {
-        server.addEventListener("message", (event) => this.onMessage(playerId, event.data));
+        server.addEventListener("message", (event) => {
+          // Test and dev rooms bind their game socket here, not through
+          // routeConnectionMessage, so the hidden-tab grace must be refreshed
+          // here too.
+          this.lastHeard.set(server, Date.now());
+          this.onMessage(playerId, event.data);
+        });
         server.addEventListener("close", () => this.dropSocket(playerId, server));
       }
 
       // The newest connection owns this id. Adding it first means the old
       // socket's close event cannot remove the new one.
       this.sockets.add(playerId, server);
+      this.lastHeard.set(server, Date.now());
       this.streams.delete(playerId);
 
       if (!this.loop.running) this.metrics.reset(Date.now());
@@ -872,6 +883,7 @@ export class GameRoom {
 
   private bindConnection(server: WebSocket, connection: RoomConnection): void {
     this.connections.set(server, connection);
+    this.lastHeard.set(server, Date.now());
     server.addEventListener("message", (event) => this.routeConnectionMessage(server, event.data));
     server.addEventListener("close", () => this.onConnectionClose(server));
   }
@@ -879,6 +891,17 @@ export class GameRoom {
   private routeConnectionMessage(server: WebSocket, data: unknown): void {
     const connection = this.connections.get(server);
     if (!connection) return;
+    this.lastHeard.set(server, Date.now());
+    // The page tells the room when it hides, so the grace below never applies
+    // to a visible but idle player.
+    if (typeof data === "string" && data.includes('"visibility"')) {
+      try {
+        const parsed = JSON.parse(data) as { t?: unknown; hidden?: unknown };
+        if (parsed.t === "visibility") this.hiddenTabs.set(server, parsed.hidden === true);
+      } catch {
+        // A malformed message is left to the normal handler.
+      }
+    }
     if (connection.mode === "lobby") {
       this.onLobbyMessage(server, connection, data);
       return;
@@ -894,6 +917,8 @@ export class GameRoom {
     const connection = this.connections.get(server);
     if (!connection) return;
     this.connections.delete(server);
+    this.lastHeard.delete(server);
+    this.hiddenTabs.delete(server);
     if (connection.mode === "lobby") {
       // A replaced tab closes its old socket. Only the captain's current
       // socket may mark them as gone, so a captain watching the lobby is
@@ -2116,6 +2141,7 @@ export class GameRoom {
       Math.round(settings.server.tickHz / settings.server.broadcastHz),
     );
 
+    this.sweepSilentSockets(now);
     const stepStarted = performance.now();
     stepWorld(this.world, gameSecondsPerTick);
     this.lastStepMs = performance.now() - stepStarted;
@@ -2147,8 +2173,35 @@ export class GameRoom {
     this.broadcast(regular, battleNow);
   }
 
+  /**
+   * 4C-fix-2: a hidden tab throttles its timers to about one a minute. Keep a
+   * silent but open socket until settings.network.hiddenTabGraceSeconds has
+   * passed, then treat it as disconnected. The client sends a heartbeat while
+   * hidden, so an ordinary background tab never reaches this point.
+   */
+  private sweepSilentSockets(nowMs: number): void {
+    const graceMs = settings.network.hiddenTabGraceSeconds * 1_000;
+    if (!(graceMs > 0) || this.sockets.size === 0) return;
+    for (const [playerId, socket] of [...this.sockets.entries()]) {
+      // Only a tab that said it went away may be dropped for silence; a
+      // visible player may simply have nothing to say for two minutes.
+      if (this.hiddenTabs.get(socket) !== true) continue;
+      const heard = this.lastHeard.get(socket);
+      if (heard === undefined || nowMs - heard <= graceMs) continue;
+      this.lastHeard.delete(socket);
+      this.dropSocket(playerId, socket);
+      try {
+        socket.close(4000, "No heartbeat");
+      } catch {
+        // The socket may already be closing.
+      }
+    }
+  }
+
   /** Drop one socket and, in test/dev rooms, schedule its ship's removal. */
   private dropSocket(playerId: string, socket: WebSocket): void {
+    this.lastHeard.delete(socket);
+    this.hiddenTabs.delete(socket);
     if (!this.sockets.remove(playerId, socket)) return;
     this.streams.delete(playerId);
     this.ghosts.disconnected(playerId);
@@ -2487,6 +2540,7 @@ export class GameRoom {
       }
       return;
     }
+    if (order.t === "visibility") return;
     if (order.t === "ping") {
       const at = typeof order.at === "number" ? order.at : Date.now();
       this.sockets.get(playerId)?.send(JSON.stringify({ t: "pong", at }));

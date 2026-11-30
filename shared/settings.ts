@@ -53,6 +53,11 @@ export const settings = {
     panelHz: 4,
     /** Draft: resolution multiplier when the governor reaches its last step. */
     lowResolutionScale: 0.7,
+    /** 4C-fix-2: a hidden tab may resume with one long frame. No single frame
+     *  may advance the drawn world by more than this. Draft: 250 ms. */
+    maxFrameStepMs: 250,
+    /** Draft: how long "Catching up…" stays up before it clears itself. */
+    catchUpNoticeMs: 4_000,
   },
 
   /** Draft: burning-ship ink, the effect gallery and the lights-off ring. */
@@ -387,20 +392,22 @@ export const settings = {
      *  Starting, stopping and tacking all build or shed way over a few
      *  seconds. Draft: 2.5. */
     speedChangeKnotsPerRealSecond: 2.5,
-    /** Draft: target time for a 90 degree turn at cruise, in REAL seconds. */
+    /** Draft: target time for a 90 degree turn at cruise, in REAL seconds.
+     *  4C-fix-2: the helm answers more quickly; these are measured against the
+     *  real 10 Hz loop in tests/route-line-4c2.test.ts. */
     turn90RealSeconds: {
-      raider: 2,
-      escort: 2.5,
-      trade: 4,
-      frigate: 3,
-      line: 5,
-      flagship: 5.5,
-      fireShip: 4,
+      raider: 1.6,
+      escort: 2,
+      trade: 3.2,
+      frigate: 2.4,
+      line: 4,
+      flagship: 4.4,
+      fireShip: 3.2,
     } as Record<string, number>,
     /** The turn rate builds and brakes over this many REAL seconds. Draft: 0.8. */
     angularEaseRealSeconds: 0.8,
-    /** A heading this close is treated as on target. Draft: 0.5 degrees. */
-    turnArrivalDeg: 0.0001,
+    /** A heading this close is treated as on target. Draft: 0.01 degrees. */
+    turnArrivalDeg: 0.01,
     /** Time a tack is allowed to take. Draft: 20 game seconds. */
     tackManoeuvreGameSeconds: 20,
     /** Every ship's closest-to-wind angle is reduced by this much. Draft: 9
@@ -415,6 +422,11 @@ export const settings = {
 
     /** Longest order the server will accept. Draft: 800 km. */
     maxOrderDistanceKm: 800,
+
+    /** 4C-fix-2: a pure-pursuit look-ahead point is a steering mark, not the
+     *  destination. At 14.4 game seconds a tick, a look-ahead inside the 4 km
+     *  arrival radius froze the ship on the spot. Draft: 0.25 km. */
+    helmTargetRadiusKm: 0.25,
 
     /** Small offset between ships ordered to the same sea point. Draft: 1.2 km. */
     groupSpreadKm: 1.2,
@@ -759,6 +771,11 @@ export const settings = {
     curveRadiusFactor: 1.5,
     /** Look-ahead distance when steering along a smooth route curve. */
     steerLookAheadKm: 6,
+    /** 4C-fix-2: a ship off the line aims this close ahead until it is back on
+     *  the track, so a sideways push is corrected instead of carried along. */
+    steerOffTrackLookAheadKm: 2.5,
+    /** Draft: a settled ship is considered on the route line inside this. */
+    routeLineToleranceMetres: 100,
     /** Predicted path is sampled in this many game seconds. Draft: 2. */
     predictionStepGameSeconds: 3,
     /** Fine two-second steps cover this many game minutes. Draft: 60. */
@@ -1317,6 +1334,12 @@ export const settings = {
     fullStateEverySeconds: 10,
     /** Round-trip ping period. Draft: 2 s. */
     pingIntervalSeconds: 2,
+    /** 4C-fix-2: a hidden tab sends one of these, in REAL seconds. A hidden
+     *  tab throttles timers, so it is deliberately short. Draft: 2 s. */
+    heartbeatSeconds: 2,
+    /** 4C-fix-2: the server keeps a silent but open connection for this long
+     *  before treating it as disconnected. Draft: 120 s. */
+    hiddenTabGraceSeconds: 120,
     /** Own-fleet detail (ship panel) is sent at this period. Draft: 0.5 s. */
     fleetDetailSeconds: 0.5,
     /** A battle-zone player gets the fast rate within this radius. Draft: 3 km. */

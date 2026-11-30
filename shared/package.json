@@ -342,6 +342,10 @@
       "types": "./dist/renderMotion.d.ts",
       "default": "./dist/renderMotion.js"
     },
+    "./tab-lifecycle": {
+      "types": "./dist/tabLifecycle.d.ts",
+      "default": "./dist/tabLifecycle.js"
+    },
     "./fire-visuals": {
       "types": "./dist/fireVisuals.d.ts",
       "default": "./dist/fireVisuals.js"

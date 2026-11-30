@@ -105,6 +105,9 @@ export interface Ship {
   order: SailToOrder | null;
   /** Look-ahead point used to steer a planned route; order keeps the goal. */
   helmTarget?: SailToOrder;
+  /** 4C-fix-2: the helmsman's last sideways distance from the route line, in
+   *  metres. Zero on a direct order with no planned route. */
+  crossTrackM?: number;
   /** Combat intention. */
   stance: Stance;
   /** Stand and fire (default) or match the target alongside. */

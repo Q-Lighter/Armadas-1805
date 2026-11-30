@@ -782,6 +782,8 @@ for (const size of [
   { width: 1280, height: 800 },
   { width: 412, height: 915 },
   { width: 740, height: 360 },
+  // 4C-fix-2: the phone audit size from the brief.
+  { width: 360, height: 800 },
 ]) {
   alpha.window.innerWidth = size.width;
   alpha.window.innerHeight = size.height;
